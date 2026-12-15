@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import time
 from benchmark import ignored, require
+from quality_presets import isolated_editor, preview
 from quality_suites import isolate, plan
 
 
@@ -53,10 +54,14 @@ def orbit_pass(line):
     return isinstance(data,dict) and type(data.get('checks')) is int and data['checks']>=78 and data.get('failures')==[]
 
 
-def evaluate(step,code,log):
+def evaluate(step,code,log,stderr=''):
+    # A progress message without a newline must not hide a Godot diagnostic.
     log = re.sub(r'\x1b\[[0-9;]*m','',log)
     marker = marker_line(step,log)
-    errors = re.findall(r'(?m)^\s*(?:SCRIPT ERROR:|ERROR:|QUALITY FAIL|FAIL ).*$',log)
+    if stderr:
+        log += '\n' + re.sub(r'\x1b\[[0-9;]*m','',stderr)
+    errors = re.findall(r'(?m)^[ \t]*(?:SCRIPT ERROR:|ERROR:|QUALITY FAIL|FAIL ).*$'
+                        r'|(?:SCRIPT ERROR:|ERROR:).*(?=\n[ \t]+at: )',log)
     if code or errors or (step.marker and not marker):
         detail = errors[0].strip() if errors else 'Exit '+str(code)
         if not code and not errors:
@@ -90,14 +95,30 @@ def execute(step,args,root,env):
     try:
         cmd,env = process_options(step,args,root,env)
         p = subprocess.run(cmd+list(step.args),cwd=root,env=env,stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT,timeout=args.timeout,text=True,
+                           stderr=subprocess.PIPE,timeout=args.timeout,text=True,
                            encoding='utf-8',errors='replace',creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-        result = evaluate(step,p.returncode,p.stdout.replace(str(root),'<game>'))
+        result = evaluate(step,p.returncode,p.stdout.replace(str(root),'<game>'),
+                          (p.stderr or '').replace(str(root),'<game>'))
     except subprocess.TimeoutExpired:
         result = dict(name=step.name,status='BLOCKED',message='Timeout')
     except (OSError,ValueError) as exc:
         result = dict(name=step.name,status='BLOCKED',message=str(exc))
     result['seconds'] = round(time.monotonic()-start,3)
+    return result
+
+
+def editor_result(step, args, root, env, temp):
+    info = dict(action='blocked', restored=None)
+    result = dict(name=step.name)
+    try:
+        with isolated_editor(root, temp/'workspace', info):
+            result = execute(step, args, root, env)
+    except (OSError, ValueError) as exc:
+        message = str(exc)
+        if result.get('message'):
+            message = result['message'] + ' | ' + message
+        result.update(status='BLOCKED', message=message)
+    result['android_run'] = info
     return result
 
 
@@ -109,6 +130,8 @@ def perform(args, root, steps, temp):
     for step in steps:
         if results and results[-1]['status']!='PASS':
             results.append(dict(name=step.name,status='NOT_RUN',message='Earlier step failed'))
+        elif args.isolate_android_run and step.name in ('import', 'editor_scan'):
+            results.append(editor_result(step, args, root, env, temp))
         else:
             results.append(execute(step,args,root,env))
     return results
@@ -122,7 +145,11 @@ def run(args):
     require(1<=args.timeout<=1800,'Use a timeout from 1 to 1800 seconds')
     steps = plan(project,args.suite,args.scene,args.csproj)
     if not args.apply:
-        return [dict(name=s.name,status='NOT_RUN',message='Preview',tool=s.tool,args=s.args) for s in steps]
+        rows = [dict(name=s.name,status='NOT_RUN',message='Preview',tool=s.tool,args=s.args) for s in steps]
+        if args.isolate_android_run:
+            editor = next(row for row in rows if row['name'] in ('import', 'editor_scan'))
+            editor['android_run'] = preview(project)
+        return rows
     with tempfile.TemporaryDirectory(prefix='gd-check-') as name:
         temp = Path(name).resolve()
         require(not temp.is_relative_to(workspace),'Temporary folder is inside source')

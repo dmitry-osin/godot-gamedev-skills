@@ -40,6 +40,8 @@ def plan_options(cmd):
     cmd.add_argument('--contract',type=Path)
     cmd.add_argument('--feedback',action='store_true',help='Include up to three short failure messages in repairs')
     cmd.add_argument('--repairs',type=int,default=1)
+    cmd.add_argument('--isolate-android-run',action='store_true',
+                     help='Detach runnable Android presets for candidate editor preparation')
     cmd.add_argument('--suite',choices=SUITES,required=True)
     cmd.add_argument('--scene')
     cmd.add_argument('--csproj')

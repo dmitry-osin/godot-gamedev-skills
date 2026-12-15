@@ -35,7 +35,9 @@ def junit(result):
         if tag:
             message = clean(step.get('message',step['status']))
             ET.SubElement(case,tag,message=message[:200]).text = message
-        if step.get('marker'):
+        if 'android_run' in step:
+            ET.SubElement(case,'system-out').text = json.dumps({'android_run':step['android_run']})
+        elif step.get('marker'):
             ET.SubElement(case,'system-out').text = clean(step['marker'])
     ET.indent(suite)
     return ET.tostring(suite,encoding='utf-8',xml_declaration=True)

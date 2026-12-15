@@ -1,5 +1,6 @@
 """Bound the build, test and repair cycle. Author: Dmitry Osin."""
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -11,7 +12,9 @@ from benchmark import ignored, require
 from flow_workspace import save, snapshot, verify
 from flow_plan import request
 from flow_edits import bundle, revise
-from quality_report import EXIT, outcome
+from quality_report import EXIT, junit, outcome
+from quality_runtime import marker_line
+from quality_suites import plan, runtime_steps
 from quality_scan import digest, read_json
 
 QUALITY = Path(__file__).with_name('quality.py')
@@ -23,26 +26,79 @@ def check_args(info,root,folder,baseline):
             '--out',str(folder),'--apply']
     if baseline:
         args += ['--baseline',str(baseline),'--suite',info['suite'],'--engine',info['engine']]
+        if info.get('isolate_android_run'):
+            args.append('--isolate-android-run')
         for key in ('scene','csproj','dotnet'):
             if info[key]:
                 args += ['--'+key,info[key]]
     return args
 
 
-def validate_reports(report,folder):
+def validate_editor(row, isolated):
+    if not isolated:
+        require('android_run' not in row,'Unexpected Android isolation')
+        return
+    info = row.get('android_run',{})
+    valid = info == dict(action='unchanged',restored=None)
+    require(isinstance(info,dict),'Invalid Android isolation metadata')
+    if info.get('action')=='detached':
+        valid = info.get('restored') is True and re.fullmatch('[a-f0-9]{64}',info.get('sha256',''))
+    require(valid,'Unverified Android preset restoration')
+
+
+def validate_success(report, info, root):
+    rows = report['steps']
+    names = [row['name'] for row in rows]
+    if info is not None:
+        steps = plan(root,info['suite'],info['scene'],info['csproj'])
+        expected = ['analysis','architecture','quality'] + [s.name for s in steps]
+        require(names==expected,'Unexpected check steps')
+        isolated = info.get('isolate_android_run',False)
+    else:
+        # Standalone reports can only be checked against their declared suite.
+        suite = report.get('suite')
+        if not suite:
+            return
+        steps = runtime_steps(suite,'res://Main.tscn' if suite=='scene' else None)
+        require(names[-len(steps):]==[s.name for s in steps],'Incomplete suite')
+        isolated = any('android_run' in row for row in rows)
+    editors = [row for row in rows if row['name'] in ('editor_scan','import')]
+    require(len(editors)==1,'Expected one editor step')
+    validate_editor(editors[0],isolated)
+    for row in rows:
+        if row is not editors[0]:
+            require('android_run' not in row,'Unexpected isolation metadata')
+        if row['name'] not in ('analysis','architecture','quality'):
+            require(type(row.get('exit_code')) is int and row['exit_code']==0,'Unsuccessful process')
+    for step,row in zip(steps,rows[-len(steps):]):
+        if step.marker:
+            marker = row.get('marker') or ''
+            require(marker and marker_line(step,marker)==marker,'Missing or invalid success marker')
+
+
+def validate_reports(report,folder,info=None,root=None):
     try:
         suite = ET.parse(folder/'junit.xml').getroot()
     except ET.ParseError as exc:
         raise ValueError('Unreadable JUnit report') from exc
     cases = suite.findall('testcase')
     rows = report['steps']
-    require(rows and len(cases)==len(rows),'Incomplete JUnit report')
+    require(suite.tag=='testsuite' and rows and len(cases)==len(rows),'Incomplete JUnit report')
     tags = {'FAIL':'failure','BLOCKED':'error','NOT_RUN':'skipped'}
     for case,row in zip(cases,rows):
         actual = [child.tag for child in case if child.tag in tags.values()]
         expected = [] if row['status']=='PASS' else [tags[row['status']]]
         require(case.get('name')==row['name'] and actual==expected,'JSON and JUnit disagree')
     require(outcome(rows)==report['status'],'Inconsistent step results')
+    if report.get('mode'):
+        reference = ET.fromstring(junit(report))
+        for key in ('tests','errors','failures','skipped'):
+            require(suite.get(key)==reference.get(key),'Inconsistent JUnit counts')
+        for case,expected in zip(cases,reference.findall('testcase')):
+            require([e.text for e in case.findall('system-out')]==
+                    [e.text for e in expected.findall('system-out')],'Inconsistent JUnit evidence')
+    if report['status']=='PASS':
+        validate_success(report,info,root)
 
 
 def check(info,root,folder,baseline=None):
@@ -54,7 +110,13 @@ def check(info,root,folder,baseline=None):
     require((folder/'report.json').is_file(), 'No quality report')
     report = read_json(folder/'report.json')
     require(proc.returncode==EXIT[report['status']], 'Inconsistent quality status')
-    validate_reports(report,folder)
+    mode = 'check' if baseline else 'baseline'
+    require(report.get('schema')=='gd-quality-report-1' and report.get('mode')==mode and
+            report.get('suite')==(info['suite'] if baseline else None),'Unexpected quality report')
+    if mode=='baseline' and report['status']=='PASS':
+        require([r['name'] for r in report['steps']]==['analysis','architecture','baseline'],
+                'Incomplete baseline')
+    validate_reports(report,folder,info if baseline else None,root)
     return report
 
 

@@ -29,6 +29,8 @@ def options():
         parser.add_argument('--policy',type=Path)
     for parser in (test,check):
         parser.add_argument('--suite',choices=SUITES,required=parser==test)
+        parser.add_argument('--isolate-android-run',action='store_true',
+                            help='Detach runnable Android presets only during editor preparation in the copy')
         parser.add_argument('--engine',default=None)
         parser.add_argument('--dotnet',default=None)
         parser.add_argument('--csproj')
@@ -85,7 +87,7 @@ def validate_request(args):
         return
     if not args.suite:
         flags = ('engine','dotnet','timeout','csproj','workspace')
-        require(all(getattr(args,k) is None for k in flags),'Runtime options require --suite')
+        require(not args.isolate_android_run and all(getattr(args,k) is None for k in flags),'Runtime options require --suite')
         return
     args.engine = args.engine or 'godot'
     args.dotnet = args.dotnet or 'dotnet'

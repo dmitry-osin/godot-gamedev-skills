@@ -31,6 +31,8 @@ def prepare(args):
                 suite=args.suite,scene=args.scene,csproj=args.csproj,contract=mapped(args.contract,args.edit,root),
                 planner=args.planner,builder=args.builder,engine=executable(args.engine),
                 opencode=executable(args.opencode),dotnet=None)
+    if getattr(args,'isolate_android_run',False):
+        info['isolate_android_run'] = True
     if any(s.tool=='dotnet' for s in steps):
         info['dotnet'] = executable(args.dotnet)
     return dest,info

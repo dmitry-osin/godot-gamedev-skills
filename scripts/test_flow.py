@@ -15,6 +15,7 @@ import flow_opencode as client
 from flow_workspace import mapped, save, script, snapshot, verify
 from flow_plan import create, proposal
 from quality_scan import digest
+from quality_report import junit
 
 PLAN = dict(steps=['Adjust score'],checks=['Test three'],risks=[])
 PASS = dict(status='PASS',steps=[dict(name='project_scene',status='PASS')])
@@ -79,6 +80,18 @@ class Project(unittest.TestCase):
             ask.assert_not_called()
         self.assertFalse(self.dest.exists())
 
+    def test_android_isolation_in_approval(self):
+        self.args.apply = False
+        strict = create(self.args)['plan']
+        self.args.isolate_android_run = True
+        isolated = create(self.args)['plan']
+        self.assertNotEqual(digest(strict),digest(isolated))
+        self.assertNotIn('isolate_android_run',strict)
+        flag = '--isolate-android-run'
+        self.assertIn(flag,checks.check_args(isolated,self.root,self.dest,'base'))
+        self.assertNotIn(flag,checks.check_args(isolated,self.root,self.dest,None))
+        self.assertNotIn(flag,checks.check_args(strict,self.root,self.dest,'base'))
+
     def test_approval(self):
         plan = self.plan()
         plan['goal'] += ' changed'
@@ -133,6 +146,68 @@ class Project(unittest.TestCase):
         checks.validate_reports(PASS,self.dest)
         with self.assertRaises(ValueError):
             checks.validate_reports(FAIL,self.dest)
+
+    def cars_report(self):
+        def passed(name,**data):
+            return dict(name=name,status='PASS',**data)
+        meta = dict(action='detached',restored=True,sha256='a'*64)
+        rows = [passed('analysis'),passed('architecture'),passed('quality'),
+                passed('editor_scan',exit_code=0,android_run=meta),
+                passed('assembly',exit_code=0,marker='QUALITY PASS assembly checks=1415 parts=207 locks=18'),
+                passed('reload',exit_code=0,marker='QUALITY PASS reload checks=21 parts=0 locks=0')]
+        return dict(schema='gd-quality-report-1',suite='cars',mode='check',steps=rows,status='PASS')
+
+    def check_cars(self,report,xml=None,isolated=True):
+        info = dict(project_id='sample',suite='cars',engine=sys.executable,scene=None,csproj=None,dotnet=None)
+        if isolated:
+            info['isolate_android_run'] = True
+        self.dest.mkdir(exist_ok=True)
+        save(self.dest/'report.json',report)
+        (self.dest/'junit.xml').write_bytes(xml or junit(report))
+        with patch.object(checks.subprocess,'run',return_value=SimpleNamespace(returncode=0)):
+            return checks.check(info,self.root,self.dest,'base')
+
+    def test_cars_report_controls(self):
+        data = self.cars_report()
+        self.assertEqual(self.check_cars(data),data)
+        row = data['steps'][3]
+        row['android_run'] = dict(action='unchanged',restored=None)
+        self.assertEqual(self.check_cars(data),data)
+        del row['android_run']
+        self.assertEqual(self.check_cars(data,isolated=False),data)
+
+    def test_isolation_evidence(self):
+        data = self.cars_report()
+        row = data['steps'][3]
+        xml = junit(data).replace(b'true',b'false')
+        with self.assertRaises(ValueError):
+            self.check_cars(data,xml)
+        for action in ('detached','planned','blocked'):
+            row['android_run'].update(action=action,restored=False)
+            with self.subTest(action=action),self.assertRaises(ValueError):
+                self.check_cars(data)
+        del row['android_run']
+        with self.assertRaises(ValueError):
+            self.check_cars(data)
+
+    def test_incomplete_or_wrong_suite(self):
+        for case in ('missing','swapped','suite','marker','code','editor'):
+            data = self.cars_report()
+            rows = data['steps']
+            if case=='missing':
+                rows.pop()
+            elif case=='swapped':
+                rows[-2:] = rows[-2:][::-1]
+            elif case=='suite':
+                data['suite'] = 'boot'
+            elif case=='marker':
+                rows[-2]['marker'] = 'QUALITY PASS assembly checks=1 parts=1 locks=0'
+            elif case=='code':
+                rows[-1]['exit_code'] = 1
+            else:
+                rows[3]['name'] = 'import'
+            with self.subTest(case=case),self.assertRaises(ValueError):
+                self.check_cars(data)
 
     def test_failed_call_remembered(self):
         self.plan()

@@ -10,7 +10,7 @@ from unittest.mock import patch
 from types import SimpleNamespace
 sys.dont_write_bytecode = True
 from quality_baseline import differences
-from quality_runtime import evaluate, execute
+from quality_runtime import evaluate, execute, perform
 from quality_suites import Step, editor_step, runtime_steps
 from quality_scan import policy
 from quality_report import outcome
@@ -157,6 +157,59 @@ class Checks(unittest.TestCase):
             data = self.call('check',2,'--'+key,value,'--apply')
             self.assertIn('--suite',data['steps'][0]['message'])
 
+    def test_android_preview(self):
+        flag = '--isolate-android-run'
+        preset = self.put('export_presets.cfg','[preset.0]\nname="Phone"\nplatform="Android"\nrunnable=true')
+        before = preset.read_bytes()
+        for mode in ('check','test'):
+            result = self.call(mode,3,flag,'--suite','boot')
+            self.assertEqual(result['steps'][-2]['android_run']['action'],'planned')
+        self.assertIn('--suite',self.call('check',2,flag)['steps'][0]['message'])
+        regular = self.call('test',3,'--suite','boot')
+        self.assertNotIn('android_run',regular['steps'][0])
+        self.assertEqual(preset.read_bytes(),before)
+
+    def test_android_unchanged(self):
+        d = self.call('check',2,'--suite','boot','--project-id','demo','--isolate-android-run',
+                      '--engine','no-such-engine-479','--apply')
+        self.assertEqual(d['steps'][-2]['android_run']['action'],'unchanged')
+        self.assertEqual(d['steps'][-1]['status'],'NOT_RUN')
+
+    def test_android_error_exit_zero(self):
+        path = self.put('export_presets.cfg','[preset.0]\nplatform="Android"\nname="Phone"\nrunnable=true')
+        args = SimpleNamespace(isolate_android_run=True, engine=sys.executable, timeout=1)
+        workspace = self.root.resolve()/'workspace'
+        workspace.mkdir()
+        copy = workspace/path.name
+        copy.write_bytes(path.read_bytes())
+        steps = [Step('import',('--import',)),Step('boot',())]
+        failure = subprocess.CompletedProcess([],0,'ERROR: fixture import failure')
+        with patch('quality_runtime.subprocess.run',return_value=failure) as call:
+            first, second = perform(args,workspace,steps,self.root.resolve())
+        call.assert_called_once()
+        self.assertEqual(first['status'],'BLOCKED')
+        self.assertTrue(first['android_run']['restored'])
+        self.assertEqual(second['status'],'NOT_RUN')
+        self.assertEqual(copy.read_bytes(),path.read_bytes())
+
+    def test_android_report_on_failure(self):
+        self.put('export_presets.cfg','[preset.0]\nplatform="Android"\nname="PrivateName"\nrunnable=true')
+        dest = self.root/'android'
+        report = self.call('test',2,'--suite','boot','--engine','no-such-engine-479',
+                           '--out',dest,'--isolate-android-run','--apply')
+        first, second = report['steps']
+        self.assertEqual((first['status'],second['status']),('BLOCKED','NOT_RUN'))
+        self.assertTrue(first['android_run']['restored'])
+        self.assertNotIn('PrivateName',json.dumps(report))
+        xml = ET.parse(dest/'junit.xml').findtext('testcase/system-out')
+        self.assertEqual(json.loads(xml)['android_run'],first['android_run'])
+
+    def test_android_invalid_blocks_before_engine(self):
+        self.put('export_presets.cfg','[preset.0]\nplatform="Android"\nname="A"\nname="B"')
+        report = self.call('test',2,'--suite','boot','--isolate-android-run','--apply')
+        self.assertEqual(report['steps'][0]['android_run']['action'],'blocked')
+        self.assertEqual(report['steps'][1]['status'],'NOT_RUN')
+
     def test_missing_scene(self):
         self.call('test',2,'--suite','scene','--scene','res://missing.tscn')
 
@@ -182,6 +235,42 @@ class Results(unittest.TestCase):
                          (0,s.marker+'\nSCRIPT ERROR: bad'),(0,'prefix '+s.marker)]:
             self.assertEqual(evaluate(s,code,log)['status'],'FAIL')
         self.assertIsNone(evaluate(Step('import',()),1,'bad')['marker'])
+
+    def test_separate_diagnostics(self):
+        step = Step('scene',(), 'QUALITY PASS scene')
+        args = SimpleNamespace(engine=sys.executable,timeout=1)
+        for out, err, want in [('Loading... \n'+step.marker, 'ERROR: failed', 'FAIL'),
+                               ('',step.marker,'FAIL'), (step.marker,'WARNING: note','PASS')]:
+            result = subprocess.CompletedProcess([],0,out,err)
+            with patch('quality_runtime.subprocess.run',return_value=result) as call:
+                row = execute(step,args,Path.cwd(),{'XDG_DATA_HOME':'temp/data'})
+            self.assertEqual(row['status'],want)
+            self.assertEqual(call.call_args.kwargs['stderr'],subprocess.PIPE)
+            if want=='PASS':
+                self.assertEqual(row['warnings'],[err])
+
+    def test_joined_diagnostic_with_engine_context(self):
+        step = Step('scene',(), 'QUALITY PASS scene')
+        for label in ('ERROR:', 'SCRIPT ERROR:'):
+            line = 'Loading... \x1b[31m'+label+' failed\x1b[0m\n   at: push_error (x:1)\n'
+            self.assertEqual(evaluate(step,0,line+step.marker)['status'],'FAIL')
+            self.assertEqual(evaluate(Step('import',()),0,line)['status'],'BLOCKED')
+        self.assertEqual(evaluate(step,0,'Example ERROR: in docs\n'+step.marker)['status'],'PASS')
+
+    def test_inactive_change_stops_scene(self):
+        with tempfile.TemporaryDirectory() as name:
+            temp = Path(name).resolve()
+            root = temp/'workspace'
+            root.mkdir()
+            args = SimpleNamespace(engine=sys.executable,timeout=1,isolate_android_run=True)
+            def editor(*a,**kw):
+                (root/'export_presets.cfg').write_bytes(b'; created')
+                return subprocess.CompletedProcess([],0,'')
+            with patch('quality_runtime.subprocess.run',side_effect=editor) as run:
+                rows = perform(args,root,[Step('editor_scan',()), Step('boot',())],temp)
+            self.assertEqual([r['status'] for r in rows],['BLOCKED','NOT_RUN'])
+            self.assertEqual(run.call_count,1)
+            self.assertEqual(rows[0]['android_run']['action'],'blocked')
 
     def test_colored_error(self):
         log = '\x1b[31mERROR: fail\x1b[0m\nQUALITY PASS scene'
