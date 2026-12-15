@@ -1,0 +1,277 @@
+"""Offline checks for approval, review, rollback and failure handling. Author: Dmitry Osin."""
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+sys.dont_write_bytecode = True
+import flow_checks as checks
+import godot_flow as flow
+import flow_edits as edits
+import flow_opencode as client
+from flow_workspace import mapped, save, script, snapshot, verify
+from flow_plan import create, proposal
+from quality_scan import digest
+
+PLAN = dict(steps=['Adjust score'],checks=['Test three'],risks=[])
+PASS = dict(status='PASS',steps=[dict(name='project_scene',status='PASS')])
+FAIL = dict(status='FAIL',steps=[dict(name='project_scene',status='FAIL',exit_code=1)])
+CRASH = dict(status='FAIL',steps=[dict(name='editor_scan',status='FAIL',exit_code=-6)])
+
+
+def edit(old='return 0',new='return 1',path='Score.gd'):
+    return dict(edits=[dict(old=old,new=new,path=path)])
+
+
+class Project(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        base = Path(temp.name).resolve()
+        self.root = base/'game'
+        self.root.mkdir()
+        self.dest = base/'session'
+        (self.root/'project.godot').write_text('[application]\nconfig/name="Score"')
+        self.original = b'func score():\r\n\treturn 0\r\n'
+        self.file = self.root/'Score.gd'
+        self.file.write_bytes(self.original)
+        (self.root/'Tests.gd').write_text('extends Node')
+        self.args = SimpleNamespace(project=self.root,session=self.dest,goal='Change score',project_id='sample',
+                       edit=['Score.gd'],context=['Tests.gd'],repairs=1,contract=None,csproj=None,apply=True,feedback=False,
+                       scene=None,suite='boot',engine=sys.executable,opencode=sys.executable,
+                       planner=client.MODELS[0],builder=client.MODELS[1])
+
+    def plan(self):
+        with patch.object(client,'ask',return_value=PLAN):
+            result = create(self.args)
+        self.args.approve = result['plan_id']
+        return result['plan']
+
+    def build(self,reports):
+        self.info = self.plan()
+        steps = iter([PASS]+reports)
+        def check(info,root,folder,baseline=None):
+            data = next(steps)
+            folder.mkdir()
+            save(folder/'report.json',data)
+            (folder/'junit.xml').write_bytes(b'<testsuite/>')
+            return data
+        patches = [edit(),edit('return 1','return 2')]
+        with patch.dict(os.environ,DEEPSEEK_API_KEY='offline-placeholder'), \
+                patch.object(client,'ask',side_effect=patches) as model, patch.object(checks,'check',check):
+            result = checks.run(self.dest,self.info,self.args)
+            self.calls = model.call_count
+        self.assertEqual(self.file.read_bytes(),self.original)
+        self.args.mode = 'publish'
+        self.args.approve = result.get('candidate_id')
+        return result
+
+    def publish(self):
+        return edits.publish(self.dest,self.info,self.args)
+
+    def test_preview(self):
+        self.args.apply = False
+        with patch.object(client,'ask') as ask:
+            self.assertEqual(create(self.args)['status'],'PREVIEW')
+            ask.assert_not_called()
+        self.assertFalse(self.dest.exists())
+
+    def test_approval(self):
+        plan = self.plan()
+        plan['goal'] += ' changed'
+        with self.assertRaises(ValueError):
+            checks.run(self.dest,plan,self.args)
+        self.assertFalse((self.dest/'started.json').exists())
+
+    def test_source_drift(self):
+        plan = self.plan()
+        (self.root/'Tests.gd').write_text('changed')
+        with self.assertRaises(ValueError):
+            checks.run(self.dest,plan,self.args)
+
+    def test_contract(self):
+        contract = self.dest.parent/'work.json'
+        row = dict(kind='existing',owner='A',criterion='AC',dependsOn=[],path='Score.gd')
+        data = dict(id='GAME',tasks=[dict(id='A')],criteria=[dict(id='AC',checks=[dict(task='A')])],fileMap=[row])
+        save(contract,data)
+        self.args.contract = contract
+        plan = self.plan()
+        verify(plan)
+        data['id']='OTHER'
+        save(contract,data)
+        with self.assertRaises(ValueError):
+            verify(plan)
+        for field,value in [('owner','bad'),('dependsOn',['missing']),('kind','new')]:
+            data['fileMap'] = [{**row,field:value}]
+            save(contract,data)
+            with self.assertRaises(ValueError):
+                mapped(contract,plan['files'])
+
+    def test_existing_dependency_and_stale_contract(self):
+        contract = self.dest.parent/'work.json'
+        row = dict(kind='existing',owner='A',criterion='AC',dependsOn=['Tests.gd'],path='Score.gd')
+        data = dict(id='GAME',tasks=[dict(id='A')],criteria=[dict(id='AC',checks=[dict(task='A')])],fileMap=[row])
+        save(contract,data)
+        self.args.contract = contract
+        plan = self.plan()
+        self.assertTrue(flow.status(self.dest,plan)['contract_current'])
+        data['id']='OTHER'
+        save(contract,data)
+        self.assertEqual(flow.status(self.dest,plan)['status'],'STALE')
+        for deps in [['Score.gd'],['Tests.gd','Tests.gd'],['../work.json']]:
+            row['dependsOn'] = deps
+            save(contract,data)
+            with self.assertRaises(ValueError):
+                mapped(contract,plan['files'],self.root)
+
+    def test_mismatched_results(self):
+        self.dest.mkdir()
+        (self.dest/'junit.xml').write_text('<testsuite><testcase name="project_scene"/></testsuite>')
+        checks.validate_reports(PASS,self.dest)
+        with self.assertRaises(ValueError):
+            checks.validate_reports(FAIL,self.dest)
+
+    def test_failed_call_remembered(self):
+        self.plan()
+        self.args.mode = 'run'
+        with patch.dict(os.environ,DEEPSEEK_API_KEY='local-only'), patch.object(checks,'check',return_value=PASS), \
+                patch.object(client,'ask',side_effect=ValueError('client unavailable')):
+            self.assertEqual(flow.execute(self.args)['status'],'BLOCKED')
+        self.args.mode = 'status'
+        self.assertEqual(flow.execute(self.args)['message'],'client unavailable')
+
+    def test_missing_candidate(self):
+        result = self.build([PASS])
+        save(self.dest/'outcome.json',result)
+        (self.dest/'ready.json').unlink()
+        with self.assertRaises(OSError):
+            flow.status(self.dest,self.info)
+
+    def test_scope(self):
+        for name in ['../game/Score.gd',str(self.file),'project.godot','.opencode/Score.gd','C:/x.cs','./Score.gd']:
+            with self.assertRaises(ValueError):
+                script(self.root,name)
+        self.args.session = self.root/'state'
+        with self.assertRaises(ValueError):
+            create(self.args)
+
+    def test_links(self):
+        try:
+            (self.root/'link.gd').symlink_to(self.file)
+        except OSError:
+            self.skipTest('Host cannot create symlinks')
+        with self.assertRaises(ValueError):
+            snapshot(self.root)
+
+    def test_edits(self):
+        for data in [edit(path='Tests.gd'),edit('missing'),edit('r'),edit(''),edit(new='return 0'),
+                     dict(edits=[]),dict(edits=edit()['edits']*2)]:
+            with self.assertRaises(ValueError):
+                edits.revise(data,self.root,['Score.gd'])
+        self.assertEqual(self.file.read_bytes(),self.original)
+
+    def test_only_reviewed_bytes(self):
+        self.build([FAIL,PASS])
+        self.assertEqual(self.calls,2)
+        self.publish()
+        self.assertEqual(self.file.read_bytes(),self.original.replace(b'0',b'2'))
+        with self.assertRaises(ValueError):
+            self.publish()
+        self.args.mode='rollback'
+        self.publish()
+        self.assertEqual(self.file.read_bytes(),self.original)
+
+    def test_tamper(self):
+        self.build([PASS])
+        for name in ('review.diff','after/Score.gd','before/Score.gd','attempt-1/report.json','attempt-1/junit.xml'):
+            path = self.dest/name
+            original = path.read_bytes()
+            path.write_bytes(b'changed')
+            with self.assertRaises(ValueError):
+                self.publish()
+            path.write_bytes(original)
+
+    def test_stale_rollback(self):
+        self.build([PASS])
+        self.publish()
+        self.file.write_bytes(b'personal work')
+        self.args.mode='rollback'
+        with self.assertRaises(ValueError):
+            self.publish()
+        self.assertEqual(self.file.read_bytes(),b'personal work')
+
+    def test_failed_commit(self):
+        other = self.root/'Tests.gd'
+        batch = [(self.file,self.original,b'new'),(other,b'wrong',b'new')]
+        with self.assertRaises(ValueError):
+            edits.commit(batch,self.root,'invalid')
+        self.assertEqual(self.file.read_bytes(),self.original)
+
+    def test_crash(self):
+        result = self.build([CRASH])
+        self.assertEqual((self.calls,result['status']),(1,'BLOCKED'))
+        self.assertFalse((self.dest/'ready.json').exists())
+
+    def test_analysis_blocked(self):
+        result = self.build([dict(status='BLOCKED',steps=[])])
+        self.assertEqual((self.calls,result['status']),(1,'BLOCKED'))
+
+    def test_feedback(self):
+        message = 'QUALITY FAIL score'
+        report = dict(steps=[dict(name='project_scene',status='FAIL',message=message+'\nsecond line')])
+        self.assertNotIn('messages',checks.diagnostics(report))
+        self.assertEqual(checks.diagnostics(report,True)['messages'],[message])
+
+    def test_limit(self):
+        result = self.build([FAIL,FAIL])
+        self.assertEqual((self.calls,result['status']),(2,'FAIL'))
+        self.assertFalse((self.dest/'ready.json').exists())
+        self.args.approve=digest(self.info)
+        with self.assertRaises(ValueError):
+            checks.run(self.dest,self.info,self.args)
+
+    def test_no_repair(self):
+        self.args.repairs=0
+        self.assertEqual(self.build([FAIL])['status'],'FAIL')
+        self.assertEqual(self.calls,1)
+
+
+class Protocol(unittest.TestCase):
+    def test_event_stream(self):
+        def event(kind,**part):
+            return json.dumps(dict(type=kind,sessionID='s',part=part))
+        text = event('text',text=json.dumps(PLAN))
+        start,end = event('step_start'),event('step_finish',reason='stop')
+        self.assertEqual(client.reply('\n'.join([start,text,end])),PLAN)
+        for bad in [event('error'),event('tool_use'),event('text',text='{"a":1,"a":2}'),
+                    event('text',text='{"blocked":true}'),event('text',text='invalid')]:
+            with self.assertRaises(ValueError):
+                client.reply('\n'.join([start,bad,end]))
+        for output in ['',start,start+'\n'+text,end,'{}']:
+            with self.assertRaises((ValueError,KeyError)):
+                client.reply(output)
+
+    def test_environment(self):
+        with patch.dict(os.environ,DEEPSEEK_API_KEY='offline-placeholder',OTHER='private'), tempfile.TemporaryDirectory() as td:
+            env = client.environment(Path(td),client.MODELS[0])
+            self.assertNotIn('OTHER',env)
+            self.assertNotIn('offline-placeholder',Path(env['OPENCODE_CONFIG']).read_text())
+            self.assertEqual(client.config(client.MODELS[1])['permission'],{'*':'deny'})
+
+    def test_missing_key(self):
+        with patch.dict(os.environ,DEEPSEEK_API_KEY=''),patch('subprocess.run') as proc:
+            with self.assertRaises(ValueError):
+                client.ask(sys.executable,client.MODELS[0],dict(phase='plan'))
+            proc.assert_not_called()
+
+    def test_plan_schema(self):
+        for obj in [dict(steps=[]),{**PLAN,'checks':[]},{**PLAN,'exec':'run'},{**PLAN,'steps':[1]}]:
+            with self.assertRaises(ValueError):
+                proposal(obj)
+
+
+if __name__=='__main__':
+    unittest.main()

@@ -1,0 +1,20 @@
+// Author: Dmitry Osin
+using WorkshopKit.Application;
+
+namespace WorkshopKit.Infrastructure;
+
+// Session-local adapter for a single writer. No disk I/O or global state.
+public sealed class MemoryProgress : IProgressStore
+{
+    private int _count;
+
+    public int Read() => _count;
+
+    public bool TryAdvance(int expected)
+    {
+        if (expected != _count)
+            return false;
+        _count++;
+        return true;
+    }
+}

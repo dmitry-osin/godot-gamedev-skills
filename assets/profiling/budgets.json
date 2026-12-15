@@ -1,0 +1,5 @@
+{
+  "pc60": {"fps": 60, "spike_ms": 33.333333, "max_over_pct": 5, "regression_pct": 10, "noise_ms": 0.5},
+  "android60": {"fps": 60, "spike_ms": 33.333333, "max_over_pct": 5, "regression_pct": 12, "noise_ms": 1.0},
+  "android30": {"fps": 30, "spike_ms": 66.666667, "max_over_pct": 5, "regression_pct": 12, "noise_ms": 1.0}
+}

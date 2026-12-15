@@ -1,0 +1,39 @@
+// Author: Dmitry Osin
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Atlas.Core;
+
+public static class Terrain
+{
+    public static Task<float[]> GenerateAsync(int sector, int samples, CancellationToken token) =>
+        Task.Run(() => Generate(sector, samples, token), token);
+
+    public static float[] Generate(int sector, int samples, CancellationToken token)
+    {
+        if (samples is < 2 or > 4096)
+            throw new ArgumentOutOfRangeException(nameof(samples));
+        token.ThrowIfCancellationRequested();
+        var heights = new float[samples];
+        Fill(heights, sector, token);
+        return heights;
+    }
+
+    // The caller owns the buffer. No engine objects cross the worker boundary.
+    public static void Fill(Span<float> output, int sector, CancellationToken token)
+    {
+        if (output.Length < 2)
+            throw new ArgumentException("At least two samples required");
+        float offset = sector * 1.7f;
+        for (int i = 0; i < output.Length; i++)
+        {
+            if ((i & 31) == 0)
+                token.ThrowIfCancellationRequested();
+            float x = i * 1f / (output.Length - 1);
+            output[i] = 0.48f + 0.22f * MathF.Sin(8 * x + offset)
+                + 0.11f * MathF.Cos(26 * x - offset)
+                + 0.045f * MathF.Sin(74 * x + 3 * offset);
+        }
+    }
+}

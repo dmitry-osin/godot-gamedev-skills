@@ -1,0 +1,125 @@
+// Author: Dmitry Osin
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+using Atlas.Core;
+
+internal static class Program
+{
+    private static int _count;
+    private static void Check(bool ok, string detail)
+    {
+        if (!ok) throw new InvalidOperationException(detail);
+        _count++;
+    }
+
+    private static void Profiles()
+    {
+        var a = Terrain.Generate(0, 128, default);
+        Check(a.AsSpan().SequenceEqual(Terrain.Generate(0, 128, default)), "repeat");
+        Check(!a.AsSpan().SequenceEqual(Terrain.Generate(1, 128, default)), "sector");
+        Check(Array.TrueForAll(a, x => x is >= 0 and <= 1), "bounds");
+        try { Terrain.Generate(0, 50, new CancellationToken(true)); }
+        catch (OperationCanceledException) { _count++; return; }
+        throw new InvalidOperationException("cancellation");
+    }
+
+    private static void LateResult()
+    {
+        var first = new TaskCompletionSource<float[]>();
+        var next = new TaskCompletionSource<float[]>();
+        CancellationToken previous = default;
+        int calls = 0;
+        using var s = new Survey((_, _, token) =>
+        {
+            if (++calls > 1) return next.Task;
+            previous = token;
+            return first.Task;
+        });
+        Check(s.Start(2) && !s.Start(2), "busy");
+        s.Cancel();
+        Check(previous.IsCancellationRequested && s.Start(2), "cancel");
+        first.SetResult(new float[] { 0, 1 });
+        Check(s.Poll() == Update.None && s.Count == 0, "late");
+        next.SetResult(new float[] { 1, 0 });
+        Check(SpinWait.SpinUntil(() => s.Poll() == Update.Applied, 3000), "current");
+        Check(s.Profile.Span[0] == 1 && s.Count == 1, "profile");
+        Check(s.Poll() == Update.None, "once");
+    }
+
+    private static void Recovery()
+    {
+        int n = 0;
+        using var s = new Survey((_, size, _) => ++n switch
+        {
+            1 => throw new InvalidOperationException("test"),
+            2 => Task.FromCanceled<float[]>(new CancellationToken(true)),
+            3 => Task.FromResult(Array.Empty<float>()),
+            _ => Task.FromResult(new float[size])
+        });
+        Check(s.Start(2) && s.Poll() == Update.Failed, "fault");
+        Check(s.LastError?.Message == "test" && s.Count == 0, "diagnostics");
+        Check(s.Start(2) && s.Poll() == Update.Cancelled, "cancelled task");
+        Check(s.Start(2) && s.Poll() == Update.Failed, "shape");
+        CompleteAndClose(s);
+    }
+
+    private static void CompleteAndClose(Survey s)
+    {
+        for (int i = 0; i < Survey.Limit; i++)
+            Check(s.Start(2) && s.Poll() == Update.Applied, "retry");
+        Check(s.State == Phase.Complete && !s.Start(2), "limit");
+        s.Dispose();
+        Check(!s.Start(2) && s.State == Phase.Closed, "closed");
+    }
+
+    private static void ReentrantClose()
+    {
+        Survey? survey = null;
+        bool started = false;
+        survey = new Survey((_, size, token) =>
+        {
+            token.Register(() => { started = survey!.Start(2); });
+            return Task.FromResult(new float[size]);
+        });
+        Check(survey.Start(2), "start close test");
+        survey.Dispose();
+        Check(!started && survey.State == Phase.Closed, "no restart from close");
+        Check(survey.Poll() == Update.None && survey.Count == 0, "no late result after close");
+    }
+
+    private static void CancellationError()
+    {
+        using var survey = new Survey((_, size, token) =>
+        {
+            token.Register(() => throw new InvalidOperationException("callback"));
+            return Task.FromResult(new float[size]);
+        });
+        Check(survey.Start(2), "start callback test");
+        survey.Dispose();
+        Check(survey.State == Phase.Closed && survey.LastError?.Message == "callback", "fault on close");
+        Check(!survey.Start(2) && survey.Poll() == Update.None, "terminal after callback error");
+    }
+
+    private static void AllocationProbe()
+    {
+        var buffer = new float[256];
+        for (int i = 0; i < 128; i++) Terrain.Fill(buffer, i, default);
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 1000; i++) Terrain.Fill(buffer, i, default);
+        long bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+        Console.WriteLine($"Fill calls=1000 samples=256 managed_bytes={bytes}");
+        GC.KeepAlive(buffer);
+    }
+
+    public static void Main()
+    {
+        Profiles();
+        LateResult();
+        Recovery();
+        ReentrantClose();
+        CancellationError();
+        AllocationProbe();
+        Console.WriteLine($"CORE PASS {_count}");
+    }
+}

@@ -1,0 +1,106 @@
+// Author: Dmitry Osin
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Atlas.Core;
+
+public enum Phase { Ready, Computing, Complete, Closed }
+public enum Update { None, Applied, Cancelled, Failed }
+
+// Start, Poll, Cancel and Dispose belong to one owner on the main thread.
+public sealed class Survey : IDisposable
+{
+    public const int Limit = 3;
+    private readonly Func<int, int, CancellationToken, Task<float[]>> _generate;
+    private sealed record Job(CancellationTokenSource Source, Task<float[]> Work);
+    private Job? _active;
+    public Phase State { get; private set; } = Phase.Ready;
+    public int Count { get; private set; }
+    public ReadOnlyMemory<float> Profile { get; private set; }
+    public Exception? LastError { get; private set; }
+
+    public Survey(Func<int, int, CancellationToken, Task<float[]>>? generate = null)
+    {
+        _generate = generate ?? Terrain.GenerateAsync;
+    }
+
+    public bool Start(int samples)
+    {
+        if (State != Phase.Ready)
+            return false;
+        LastError = null;
+        var source = new CancellationTokenSource();
+        State = Phase.Computing;
+        var job = new Job(source, Compute(samples, source.Token));
+        if (State == Phase.Closed)
+        {
+            Stop(job);
+            return false;
+        }
+        _active = job;
+        return true;
+    }
+
+    private async Task<float[]> Compute(int samples, CancellationToken token)
+    {
+        var result = await _generate(Count, samples, token).ConfigureAwait(false);
+        if (result.Length < 2 || result.Length != samples)
+            throw new InvalidOperationException("Invalid profile");
+        return result;
+    }
+
+    public Update Poll()
+    {
+        if (_active is not { Work.IsCompleted: true } job)
+            return Update.None;
+        _active = null;
+        job.Source.Dispose();
+        State = Phase.Ready;
+        if (job.Work.IsCanceled)
+            return Update.Cancelled;
+        if (job.Work.Exception is { } fault)
+        {
+            LastError = fault.GetBaseException();
+            return Update.Failed;
+        }
+        Profile = job.Work.GetAwaiter().GetResult();
+        Count++;
+        if (Count == Limit)
+            State = Phase.Complete;
+        return Update.Applied;
+    }
+
+    public void Cancel()
+    {
+        if (_active is not { } job)
+            return;
+        _active = null;
+        // Keep the session busy until synchronous cancellation callbacks return.
+        Stop(job);
+        if (State != Phase.Closed)
+            State = Phase.Ready;
+    }
+
+    private void Stop(Job job)
+    {
+        try { job.Source.Cancel(); }
+        catch (AggregateException error) { LastError = error.GetBaseException(); }
+        finally { _ = Retire(job); }
+    }
+
+    // Observe late failures and release the source only after the worker exits.
+    private static async Task Retire(Job job)
+    {
+        try { await job.Work.ConfigureAwait(false); }
+        catch (OperationCanceledException) { }
+        catch (Exception error) { System.Diagnostics.Trace.WriteLine(error); }
+        finally { job.Source.Dispose(); }
+    }
+
+    public void Dispose()
+    {
+        State = Phase.Closed;
+        Cancel();
+    }
+}

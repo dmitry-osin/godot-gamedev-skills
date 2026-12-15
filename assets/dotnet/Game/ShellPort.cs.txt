@@ -1,0 +1,93 @@
+// Author: Dmitry Osin
+using System;
+using Godot;
+using Map = Godot.Collections.Dictionary;
+
+namespace Atlas;
+
+internal enum Screen { Menu, Play, Pause, Options, Confirm }
+
+internal readonly record struct Options(bool Hints, bool Music, int Volume, int Quality)
+{
+    internal int Samples => Quality switch { 10 => 96, 40 => 768, _ => 256 };
+
+    internal Map ToMap() => new()
+    {
+        ["hints"] = Hints, ["music"] = Music, ["volume"] = Volume, ["quality"] = Quality
+    };
+
+    internal static Options? Parse(Map data)
+    {
+        if (!Has(data, "hints", Variant.Type.Bool) || !Has(data, "music", Variant.Type.Bool))
+            return null;
+        if (!Has(data, "volume", Variant.Type.Int) || !Has(data, "quality", Variant.Type.Int))
+            return null;
+        long volume = data["volume"].AsInt64();
+        long quality = data["quality"].AsInt64();
+        if (volume is < 0 or > 100 || quality is not (10 or 20 or 40))
+            return null;
+        return new Options(data["hints"].AsBool(), data["music"].AsBool(), (int)volume, (int)quality);
+    }
+
+    private static bool Has(Map values, string key, Variant.Type type) =>
+        values.TryGetValue(key, out var value) && value.VariantType == type;
+}
+
+internal sealed class ShellPort : IDisposable
+{
+    private readonly Control _view;
+    private readonly (string Name, Callable Handler)[] _bindings;
+
+    internal ShellPort(Control view, Action<Screen> navigate, Action<Options> commit,
+        Action scan, Action back)
+    {
+        _view = view;
+        _bindings = new (string, Callable)[]
+        {
+            ("screen_changed", Callable.From<int, int>((_, next) =>
+            {
+                if (Enum.IsDefined((Screen)next)) navigate((Screen)next);
+            })),
+            ("settings_applied", Callable.From<Map>(data =>
+            {
+                if (Options.Parse(data) is { } valid) commit(valid);
+            })),
+            ("action_requested", Callable.From(scan)),
+            ("menu_back_requested", Callable.From(back))
+        };
+        foreach (var (name, handler) in _bindings)
+        {
+            if (_view.Connect(name, handler) == Error.Ok)
+                continue;
+            Dispose();
+            throw new InvalidOperationException($"Signal unavailable: {name}");
+        }
+    }
+
+    internal static Control Create()
+    {
+        var script = GD.Load<GDScript>("res://ui/shell.gd");
+        var view = script.New().As<Control>();
+        view.Call("configure", new Map
+        {
+            ["title"] = "Атлас", ["section"] = "03   /   ЭКСПЕДИЦИЯ",
+            ["action"] = "Сканировать", ["metric"] = "Секторы",
+            ["hint"] = "Исследуйте три горных хребта", ["complete"] = "Карта составлена",
+            ["question"] = "Завершить экспедицию?", ["consequence"] = "Карта будет сброшена."
+        });
+        return view;
+    }
+
+    internal void Progress(int count, int limit) => _view.Call("set_progress", count, limit);
+    internal void SetOptions(Options value) => _view.Call("set_settings", value.ToMap());
+    internal void Pause() => _view.Call("back");
+
+    public void Dispose()
+    {
+        if (!GodotObject.IsInstanceValid(_view))
+            return;
+        foreach (var (name, handler) in _bindings)
+            if (_view.IsConnected(name, handler))
+                _view.Disconnect(name, handler);
+    }
+}

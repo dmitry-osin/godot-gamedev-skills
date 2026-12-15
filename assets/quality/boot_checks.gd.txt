@@ -1,0 +1,30 @@
+extends Node
+## Test the configured entry scene. Author: Dmitry Osin.
+
+func _ready() -> void:
+	process_mode = Node.PROCESS_MODE_ALWAYS
+	await get_tree().process_frame
+	var path := str(ProjectSettings.get_setting("application/run/main_scene", ""))
+	var entry := load(path) as PackedScene
+	if not entry:
+		_finish(false)
+		return
+	var game := entry.instantiate()
+	get_tree().root.add_child(game)
+	get_tree().current_scene = game
+	for frame in 60:
+		await get_tree().process_frame
+	var active := get_tree().current_scene
+	if not is_instance_valid(active) or not active.is_inside_tree():
+		_finish(false)
+		return
+	for player in get_tree().root.find_children("*", "AudioStreamPlayer", true, false):
+		player.stop()
+	active.queue_free()
+	await get_tree().create_timer(0.25, true, false, true).timeout
+	_finish(true)
+
+
+func _finish(ok: bool) -> void:
+	print("QUALITY PASS boot frames=60" if ok else "QUALITY FAIL boot")
+	get_tree().quit(0 if ok else 1)

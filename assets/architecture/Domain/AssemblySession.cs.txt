@@ -1,0 +1,115 @@
+// Author: Dmitry Osin
+using System;
+using System.Collections.Generic;
+
+namespace WorkshopKit.Domain;
+
+public enum Mode { Ready, Selected, Dragging, Installing, Complete }
+
+public sealed record Snapshot(Mode Mode, string NextPart, int Count, int Total);
+
+// Identity is scoped to one operation. An old callback cannot finish a new one.
+public sealed class InstallTicket
+{
+    internal InstallTicket() { }
+}
+
+public sealed class AssemblySession
+{
+    private abstract record Phase(Mode Mode);
+    private sealed record Ready() : Phase(Mode.Ready);
+    private sealed record Selected() : Phase(Mode.Selected);
+    private sealed record Dragging(int Pointer) : Phase(Mode.Dragging);
+    private sealed record Installing(InstallTicket Ticket) : Phase(Mode.Installing);
+    private sealed record Complete() : Phase(Mode.Complete);
+
+    private readonly string[] _parts;
+    private Phase _phase;
+    private int _count;
+
+    public AssemblySession(IEnumerable<string> parts, int completed = 0)
+    {
+        _parts = new List<string>(parts).ToArray();
+        ValidateParts(_parts);
+        if (completed < 0 || completed > _parts.Length)
+            throw new ArgumentOutOfRangeException(nameof(completed));
+        _count = completed;
+        _phase = NextPhase();
+    }
+
+    private static void ValidateParts(string[] parts)
+    {
+        if (parts.Length == 0)
+            throw new ArgumentException("Empty assembly");
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var id in parts)
+            if (string.IsNullOrWhiteSpace(id) || !seen.Add(id))
+                throw new ArgumentException("Expected unique non-empty part IDs");
+    }
+
+    private Phase NextPhase() => _count == _parts.Length ? new Complete() : new Ready();
+
+    public Snapshot State => new(_phase.Mode,
+        _count < _parts.Length ? _parts[_count] : string.Empty, _count, _parts.Length);
+
+    public bool Select(string part)
+    {
+        if (_phase is not Ready || part != _parts[_count])
+            return false;
+        _phase = new Selected();
+        return true;
+    }
+
+    public bool BeginDrag(int pointer)
+    {
+        if (_phase is not Selected || pointer < 0)
+            return false;
+        _phase = new Dragging(pointer);
+        return true;
+    }
+
+    public InstallTicket? Drop(int pointer, string slot)
+    {
+        if (_phase is not Dragging drag || pointer != drag.Pointer)
+            return null;
+        _phase = new Selected();
+        return slot == _parts[_count] ? StartInstall() : null;
+    }
+
+    public InstallTicket? StartInstall()
+    {
+        if (_phase is not Selected)
+            return null;
+        var ticket = new InstallTicket();
+        _phase = new Installing(ticket);
+        return ticket;
+    }
+
+    public bool Owns(InstallTicket ticket) =>
+        _phase is Installing active && ReferenceEquals(active.Ticket, ticket);
+
+    public bool Finish(InstallTicket ticket)
+    {
+        if (!Owns(ticket))
+            return false;
+        _count++;
+        _phase = NextPhase();
+        return true;
+    }
+
+    public bool Cancel()
+    {
+        switch (_phase)
+        {
+            case Dragging:
+            case Installing:
+                _phase = new Selected();
+                return true;
+            case Selected:
+                _phase = new Ready();
+                return true;
+            default:
+                return false;
+        }
+    }
+}

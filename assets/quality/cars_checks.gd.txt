@@ -1,0 +1,146 @@
+extends Node
+## Exercise the actual assembly rules in a disposable profile. Author: Dmitry Osin.
+
+const EXPECTED := [7, 10, 10, 10, 12, 11, 12, 13, 10, 11, 10, 12, 11, 12, 13, 13, 10, 11, 9]
+const LEVELS := 19
+var state: Node
+var screen: Node
+var writes := 0
+var count := 0
+var parts := 0
+var locked := 0
+var problem := ""
+
+
+func _ready() -> void:
+	await get_tree().process_frame
+	state = get_node("/root/Game")
+	var profile := str(ProjectSettings.get_setting("application/config/name"))
+	if not profile.begins_with("Quality-") or OS.get_user_data_dir().get_file() != profile:
+		_end(false, "wrong test profile")
+		return
+	if "--reload-progress" in OS.get_cmdline_user_args():
+		# Let the audio mixer start before stopping the looping stream.
+		await get_tree().create_timer(0.25, true, false, true).timeout
+		_end(_verify_save(), "reload")
+		return
+	if not state.completed_levels.is_empty():
+		_end(false, "expected fresh progress")
+		return
+	state.progress_changed.connect(_record_write)
+	var catalog := load("res://scripts/vehicle_data.gd") as Script
+	if not _expect(catalog.call("get_level_count") == LEVELS, "catalogue size"):
+		_end(false, "catalogue")
+		return
+	for level in LEVELS:
+		var ok := await _level(level)
+		if not ok:
+			_end(false, "level %d" % (level + 1))
+			return
+	var covered := _expect(locked > 0 and writes == LEVELS, "coverage")
+	_end(covered and _verify_save(), "assembly")
+
+
+func _record_write() -> void:
+	writes += 1
+
+
+func _expect(condition: bool, label: String) -> bool:
+	count += 1
+	if not condition and problem.is_empty():
+		problem = label
+	return condition
+
+
+func _verify_save() -> bool:
+	if not _expect(state.completed_levels.size() == LEVELS, "completion count"):
+		return false
+	for index in LEVELS:
+		if not _expect(state.is_level_completed(index), "missing completion %d" % index):
+			return false
+	return _expect(state.unlocked_levels == LEVELS, "unlocked count")
+
+
+func _level(index: int) -> bool:
+	var game := load("res://scripts/game_screen.gd") as Script
+	screen = game.new()
+	screen.set("level_index", index)
+	add_child(screen)
+	await get_tree().process_frame
+	var entries: Array = screen.get("parts_list")
+	if not _expect(entries.size() == EXPECTED[index], "part count") or not _check_entries(entries):
+		return false
+	for item in entries:
+		if not _install(str(item["id"]), index):
+			return false
+		await get_tree().process_frame
+	if not _expect(screen.get("celebration") == true, "not celebrating"):
+		return false
+	if not _expect(state.is_level_completed(index) and writes == index + 1, "wrong save count"):
+		return false
+	screen.queue_free()
+	await get_tree().process_frame
+	return _expect(not is_instance_valid(screen), "screen retained")
+
+
+func _check_entries(entries: Array) -> bool:
+	if not _expect(not entries.is_empty(), "empty list"):
+		return false
+	var seen := {}
+	var external := ""
+	var has_internal := false
+	for item in entries:
+		var id := str(item.get("id", ""))
+		if not _expect(not id.is_empty() and not seen.has(id), "duplicate or empty id " + id):
+			return false
+		seen[id] = true
+		if item.get("internal", false):
+			has_internal = true
+		else:
+			external = id
+	if not _expect(screen.call("_is_part_locked", "__missing__"), "unknown id"):
+		return false
+	if has_internal and not external.is_empty():
+		return _reject_external(external)
+	return true
+
+
+func _reject_external(id: String) -> bool:
+	locked += 1
+	if not _expect(screen.call("_is_part_locked", id), "external unlocked early"):
+		return false
+	screen.set("selected_id", id)
+	screen.call("_install_selected")
+	return _expect(screen.get("installed").is_empty(), "lock bypassed")
+
+
+func _install(id: String, level: int) -> bool:
+	var installed: Dictionary = screen.get("installed")
+	var before := installed.size()
+	screen.call("_on_hint_pressed")
+	if not _expect(screen.get("selected_id") == id, "hint " + id):
+		return false
+	screen.call("_install_selected")
+	if not _expect(installed.size() == before + 1 and installed.has(id), "install " + id):
+		return false
+	var solid: Node = screen.get("part_nodes").get(id)
+	if not _expect(is_instance_valid(solid), "solid " + id):
+		return false
+	screen.set("selected_id", id)
+	screen.call("_install_selected")
+	if not _expect(screen.get("part_nodes").get(id) == solid, "duplicate " + id):
+		return false
+	parts += 1
+	var done: bool = installed.size() == screen.get("parts_list").size()
+	return _expect(writes == level + int(done), "premature or duplicate completion")
+
+
+func _end(ok: bool, phase: String) -> void:
+	for player in get_tree().root.find_children("*", "AudioStreamPlayer", true, false):
+		player.stop()
+	await get_tree().create_timer(0.25, true, false, true).timeout
+	if ok:
+		print("QUALITY PASS ", phase, " checks=", count, " parts=", parts, " locks=", locked)
+	else:
+		print("QUALITY FAIL ", phase, " ", problem)
+	get_tree().quit(0 if ok else 1)

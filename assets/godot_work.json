@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "id": "UI-PAUSE-01",
+  "goal": "Закрывать настройки по действию ui_cancel и возвращать фокус в меню паузы.",
+  "paths": [
+    "ui/pause_menu.tscn",
+    "ui/pause_menu.gd"
+  ],
+  "criteria": [
+    {
+      "id": "AC-1",
+      "expected": "Одно нажатие закрывает только настройки. Фокус на кнопке настроек, симуляция остаётся на паузе.",
+      "checks": [
+        {
+          "type": "manual",
+          "procedure": "Открой паузу с клавиатуры, перейди в настройки, нажми Escape один раз. Проверь видимый экран, фокус и неизменность счётчика игровых тактов.",
+          "task": "PAUSE",
+          "profile": "local",
+          "check": "pause1"
+        }
+      ]
+    },
+    {
+      "id": "AC-2",
+      "expected": "После трёх возвратов возобновление игры срабатывает один раз.",
+      "checks": [
+        {
+          "type": "manual",
+          "procedure": "Трижды открой и закрой настройки, затем выбери Продолжить. Сверь события переходов и рост счётчика симуляции.",
+          "task": "PAUSE",
+          "profile": "local",
+          "check": "pause2"
+        }
+      ]
+    }
+  ],
+  "tasks": [
+    {
+      "id": "PAUSE"
+    }
+  ],
+  "fileMap": [
+    {
+      "path": "ui/pause_menu.tscn",
+      "kind": "existing",
+      "owner": "PAUSE",
+      "dependsOn": [],
+      "criterion": "AC-1"
+    },
+    {
+      "path": "ui/pause_menu.gd",
+      "kind": "existing",
+      "owner": "PAUSE",
+      "dependsOn": [
+        "ui/pause_menu.tscn"
+      ],
+      "criterion": "AC-2"
+    }
+  ]
+}

@@ -1,0 +1,130 @@
+// Author: Dmitry Osin
+using System;
+using System.Threading.Tasks;
+using Godot;
+using Atlas.Core;
+using Map = Godot.Collections.Dictionary;
+
+namespace Atlas;
+
+public partial class SurveyChecks : Node
+{
+    private int _checks;
+    private int _events;
+    private SurveyHost _host = null!;
+    private Control _ui = null!;
+
+    private void Check(bool success, string label)
+    {
+        if (!success) throw new InvalidOperationException(label);
+        _checks++;
+    }
+
+    private void Press(string page, string button)
+    {
+        var owners = _ui.FindChildren(page, "VBoxContainer", true, false);
+        if (owners.Count != 1 || owners[0].FindChild(button, true, false) is not Button control)
+            throw new InvalidOperationException($"Missing or ambiguous button {page}/{button}");
+        if (!control.IsVisibleInTree())
+            throw new InvalidOperationException($"Hidden button {page}/{button}");
+        control.EmitSignal(BaseButton.SignalName.Pressed);
+    }
+
+    private void CheckOptions()
+    {
+        Press("Menu", "Settings");
+        var values = new Options(false, false, 32, 40);
+        _ui.Call("set_settings", values.ToMap());
+        _ui.FindChild("Apply", true, false).EmitSignal(BaseButton.SignalName.Pressed);
+        Check(_host.Settings == values, "apply typed settings");
+        var malformed = values.ToMap();
+        malformed["quality"] = "10";
+        _ui.EmitSignal("settings_applied", malformed);
+        Check(_host.Settings == values && Options.Parse(malformed) == null, "reject string");
+        malformed["quality"] = 30;
+        Check(Options.Parse(malformed) == null, "invalid quality");
+        malformed["quality"] = 20;
+        malformed["volume"] = 101;
+        Check(Options.Parse(malformed) == null && Options.Parse(new Map()) == null, "incomplete");
+    }
+
+    private void Reconnect()
+    {
+        for (int i = 0; i < 3; i++)
+        {
+            RemoveChild(_host);
+            Check(_ui.GetSignalConnectionList("action_requested").Count == 0, "disconnected");
+            AddChild(_host);
+            Check(_ui.GetSignalConnectionList("action_requested").Count == 1, "one listener");
+        }
+    }
+
+    private async Task Scan(int expected)
+    {
+        Press("Hud","Action");
+        Press("Hud","Action");
+        Check(_host.State == Phase.Computing, "started");
+        for (int i = 0; i < 240 && _host.Count < expected; i++)
+            await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        Check(_host.Count == expected && _events == expected, "single commit");
+        var bar = (ProgressBar)_ui.FindChild("Progress", true, false);
+        Check(bar.Value == expected && _host.Samples == 768, "HUD and geometry");
+        Check(!_host.IsProcessing(), "idle processing disabled");
+    }
+
+    private async Task CheckPlay()
+    {
+        Press("Menu","Start");
+        Press("Hud","Action");
+        Press("Hud","Pause");
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        Check(_host.State == Phase.Ready && _host.Count == 0, "pause cancels");
+        Press("Pause","Resume");
+        _host.Notification((int)NotificationApplicationFocusOut);
+        Check(_ui.FindChild("Resume", true, false) is Button { Visible: true } resume
+            && resume.IsVisibleInTree(), "focus loss pauses");
+        Press("Pause","Resume");
+        await Scan(1);
+        Press("Hud","Action");
+        Reconnect();
+        Check(_host.State == Phase.Ready && _host.Count == 1, "leave cancels");
+        await Scan(2);
+        await Scan(3);
+        Press("Hud","Action");
+        Check(_host.State == Phase.Complete && _events == 3, "terminal");
+        Press("Hud","Pause");
+        Press("Pause","Leave");
+        Press("Confirm","Confirm");
+        Check(_host.Count == 0 && _host.Samples == 0, "reset");
+        Press("Menu","Start");
+        Press("Hud","Action");
+        RemoveChild(_host);
+        _host.QueueFree();
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+        Check(!GodotObject.IsInstanceValid(_host) && _events == 3, "free");
+    }
+
+    public override async void _Ready()
+    {
+        try
+        {
+            await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+            _host = new SurveyHost();
+            _host.SectorReady += _ => _events++;
+            AddChild(_host);
+            _ui = _host.GetChild<Control>(0);
+            _host.Set(nameof(SurveyHost.RidgeColor), Colors.Cyan);
+            Check(_host.RidgeColor == Colors.Cyan, "export binding");
+            CheckOptions();
+            await CheckPlay();
+            GD.Print($"ATLAS PASS {_checks}");
+            GetTree().Quit();
+        }
+        catch (Exception error)
+        {
+            GD.PushError($"ATLAS FAIL {error}");
+            GetTree().Quit(1);
+        }
+    }
+}

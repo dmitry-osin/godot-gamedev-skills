@@ -1,0 +1,58 @@
+// Author: Dmitry Osin
+using System;
+using System.Collections.Generic;
+using WorkshopKit.Domain;
+
+namespace WorkshopKit.Application;
+
+// One store belongs to one fixed, ordered assembly. Calls are synchronous.
+public interface IProgressStore
+{
+    int Read();
+    bool TryAdvance(int expected);
+}
+
+public enum Outcome { Ignored, Saved, Retry }
+
+public sealed class Workshop : IDisposable
+{
+    private readonly AssemblySession _session;
+    private readonly IProgressStore _store;
+    private bool _disposed;
+
+    public Workshop(IEnumerable<string> parts, IProgressStore store)
+    {
+        _store = store;
+        _session = new AssemblySession(parts, store.Read());
+    }
+
+    public Snapshot State => _session.State;
+
+    public bool Select(string id) => !_disposed && _session.Select(id);
+    public bool BeginDrag(int pointer) => !_disposed && _session.BeginDrag(pointer);
+    public InstallTicket? Drop(int pointer, string slot) => _disposed ? null : _session.Drop(pointer, slot);
+    public InstallTicket? StartInstall() => _disposed ? null : _session.StartInstall();
+    public bool Cancel() => !_disposed && _session.Cancel();
+
+    // Run on a single event loop. The store must not re-enter the session.
+    public Outcome Finish(InstallTicket ticket)
+    {
+        if (_disposed || !_session.Owns(ticket))
+            return Outcome.Ignored;
+        if (!_store.TryAdvance(State.Count))
+        {
+            _session.Cancel();
+            return Outcome.Retry;
+        }
+        _session.Finish(ticket);
+        return Outcome.Saved;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+        _session.Cancel();
+    }
+}

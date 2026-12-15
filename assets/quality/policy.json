@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "thresholds": {"cyclomatic":10, "cognitive":15, "lines":60, "flags":5, "size":400},
+  "forbidden_edges": [],
+  "fail_on_new": ["cyclomatic","cognitive","lines","flags_review","responsibilities_review"],
+  "hot_paths": "review"
+}

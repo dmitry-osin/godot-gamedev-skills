@@ -1,0 +1,162 @@
+// Author: Dmitry Osin
+using System;
+using System.Threading.Tasks;
+using Godot;
+using WorkshopKit.Application;
+using WorkshopKit.Domain;
+using WorkshopKit.Infrastructure;
+
+namespace WorkshopKit.Tests;
+
+public partial class ArchitectureChecks : Node
+{
+    private static readonly string[] Parts = { "frame", "cab" };
+    private int _checks;
+
+    private sealed class RejectOnce : IProgressStore
+    {
+        public int Attempts { get; private set; }
+        public int Read() => 0;
+        public bool TryAdvance(int expected) => ++Attempts == 2 && expected == 0;
+    }
+
+    private void Check(bool success, string label)
+    {
+        if (!success)
+            throw new InvalidOperationException(label);
+        _checks++;
+    }
+
+    private void Reject(Action action)
+    {
+        try { action(); }
+        catch (ArgumentException) { _checks++; return; }
+        throw new InvalidOperationException("Bad input accepted");
+    }
+
+    private void CheckInteraction()
+    {
+        Reject(() => new AssemblySession(Array.Empty<string>()));
+        Reject(() => new AssemblySession(new[] { "a", "a" }));
+        Reject(() => new AssemblySession(Parts, 3));
+        var s = new AssemblySession(Parts);
+        Check(!s.Select("cab") && !s.BeginDrag(0), "out of order");
+        Check(s.Select("frame") && !s.BeginDrag(-1), "select");
+        Check(s.BeginDrag(7) && s.Drop(5, "frame") == null, "other pointer");
+        Check(s.State.Mode == Mode.Dragging && s.Cancel(), "pointer loss");
+        Check(s.BeginDrag(3) && s.Drop(3, "cab") == null, "wrong target");
+        Check(s.BeginDrag(1), "drag again");
+        CheckTickets(s);
+    }
+
+    private void CheckTickets(AssemblySession s)
+    {
+        var old = s.Drop(1, "frame")!;
+        Check(old != null && s.Cancel(), "cancel install");
+        var live = s.StartInstall()!;
+        Check(!s.Finish(old!) && s.State.Count == 0, "late callback");
+        Check(s.Finish(live) && !s.Finish(live), "duplicate callback");
+        Check(!s.Select("frame") && s.Select("cab"), "next only");
+        Check(s.Finish(s.StartInstall()!) && s.State.Mode == Mode.Complete, "complete");
+        Check(!s.Select("") && !s.Cancel() && s.State.Count == 2, "terminal state");
+    }
+
+    private void CheckStorage()
+    {
+        var fragile = new RejectOnce();
+        using var w = new Workshop(Parts, fragile);
+        Check(w.Select("frame"), "choose");
+        var t = w.StartInstall()!;
+        Check(w.Finish(t) == Outcome.Retry && w.State.Count == 0, "reject write");
+        Check(w.Finish(t) == Outcome.Ignored && fragile.Attempts == 1, "no replay");
+        Check(w.Finish(w.StartInstall()!) == Outcome.Saved && fragile.Attempts == 2, "retry");
+        var memory = new MemoryProgress();
+        var first = new Workshop(Parts, memory);
+        Check(first.Select("frame") && first.BeginDrag(0), "first");
+        var stale = first.Drop(0, "frame")!;
+        first.Dispose();
+        first.Dispose();
+        Check(first.Finish(stale) == Outcome.Ignored && !first.Select("frame"), "disposed");
+        using var next = new Workshop(Parts, memory);
+        Check(next.Select("frame"), "fresh session");
+        var ticket = next.StartInstall()!;
+        Check(next.Finish(stale) == Outcome.Ignored, "different session");
+        Check(next.Finish(ticket) == Outcome.Saved && !memory.TryAdvance(0), "single commit");
+        using var restored = new Workshop(Parts, memory);
+        Check(restored.State.NextPart == "cab" && restored.State.Count == 1, "restore");
+    }
+
+    private static void Press(Button b) => b.EmitSignal(BaseButton.SignalName.Pressed);
+
+    private async Task WaitForInstall() =>
+        await ToSignal(GetTree().CreateTimer(0.85), SceneTreeTimer.SignalName.Timeout);
+
+    private async Task CheckHost()
+    {
+        var host = new WorkshopRoot();
+        AddChild(host);
+        int notifications = 0;
+        host.PartInstalled += n => notifications += n;
+        var primary = host.View.Primary;
+        for (int i = 0; i < 3; i++)
+        {
+            Press(primary);
+            Check(host.Current?.Mode == Mode.Selected, "one listener");
+            Press(primary);
+            Check(host.Current?.Mode == Mode.Installing, "timer started");
+            RemoveChild(host);
+            Press(primary);
+            Check(host.Current == null, "detached");
+            AddChild(host);
+            await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+            Check(primary.HasFocus(), "focus after return");
+        }
+        Press(primary);
+        Press(primary);
+        Check(host.View.Cancel.HasFocus(), "focus during installation");
+        Press(host.View.Cancel);
+        await WaitForInstall();
+        Check(host.Current?.Count == 0 && notifications == 0, "cancelled timers");
+        Press(primary);
+        Press(primary);
+        await WaitForInstall();
+        Check(host.Current?.Count == 1 && notifications == 1, "single notification");
+        RemoveChild(host);
+        AddChild(host);
+        Check(host.Current?.Count == 1, "same host restores");
+        for (int i = 0; i < 2; i++)
+        {
+            Press(primary);
+            Press(primary);
+            await WaitForInstall();
+        }
+        Check(host.Current?.Mode == Mode.Complete && notifications == 6, "finish all");
+        Check(host.View.Restart.HasFocus(), "focus after completion");
+        Press(host.View.Restart);
+        Check(primary.HasFocus(), "focus after restart");
+        Check(host.Current?.Count == 0, "restart");
+        Press(primary);
+        Press(primary);
+        host.QueueFree();
+        await WaitForInstall();
+        Check(!GodotObject.IsInstanceValid(host) && notifications == 6, "free during install");
+    }
+
+    public override async void _Ready()
+    {
+        try
+        {
+            CheckInteraction();
+            CheckStorage();
+            await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+            await CheckHost();
+            GD.Print($"WORKSHOP PASS {_checks}");
+            GetTree().Quit();
+        }
+        catch (Exception error)
+        {
+            GD.PushError($"WORKSHOP FAIL {error}");
+            GetTree().Quit(1);
+        }
+    }
+}

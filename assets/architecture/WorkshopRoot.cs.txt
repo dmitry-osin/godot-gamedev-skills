@@ -1,0 +1,150 @@
+// Author: Dmitry Osin
+using Godot;
+using System;
+using WorkshopKit.Application;
+using WorkshopKit.Domain;
+using WorkshopKit.Infrastructure;
+using WorkshopKit.Presentation;
+
+namespace WorkshopKit;
+
+public partial class WorkshopRoot : Control
+{
+    [Signal] public delegate void PartInstalledEventHandler(int count);
+
+    private static readonly string[] Parts = { "frame", "wheels", "cab" };
+    private MemoryProgress _progress = new();
+    private Workshop? _work;
+    private readonly Timer _timer = new() { OneShot = true, WaitTime = 0.65 };
+    private Action? _onTimeout;
+    internal WorkshopView View { get; } = new();
+    internal Snapshot? Current => _work?.State;
+
+    public override void _EnterTree()
+    {
+        _work = new Workshop(Parts, _progress);
+        View.PrimaryRequested += OnPrimary;
+        View.CancelRequested += OnCancel;
+        View.RestartRequested += OnRestart;
+        Resized += ResizeCard;
+        if (View.GetParent() != null)
+        {
+            ResizeCard();
+            Callable.From(RenderAfterEntry).CallDeferred();
+        }
+    }
+
+    public override void _Ready()
+    {
+        AddChild(_timer);
+        AddChild(View);
+        View.SetAnchorsAndOffsetsPreset(LayoutPreset.Center);
+        View.GrowHorizontal = GrowDirection.Both;
+        View.GrowVertical = GrowDirection.Both;
+        ResizeCard();
+        Render();
+    }
+
+    private void RenderAfterEntry()
+    {
+        if (IsInsideTree())
+            Render();
+    }
+
+    private void ResizeCard()
+    {
+        View.CustomMinimumSize = new Vector2(Mathf.Clamp(Size.X - 32, 200, 400), 0);
+        View.ResetSize();
+    }
+
+    public override void _ExitTree()
+    {
+        CancelTimeout();
+        Resized -= ResizeCard;
+        View.PrimaryRequested -= OnPrimary;
+        View.CancelRequested -= OnCancel;
+        View.RestartRequested -= OnRestart;
+        _work?.Dispose();
+        _work = null;
+    }
+
+    private void OnPrimary()
+    {
+        if (_work is not { } work)
+            return;
+        if (work.State.Mode == Mode.Ready)
+            work.Select(work.State.NextPart);
+        else if (work.StartInstall() is { } ticket)
+            Schedule(work, ticket);
+        Render();
+    }
+
+    private void Schedule(Workshop owner, InstallTicket ticket)
+    {
+        CancelTimeout();
+        _onTimeout = () => Finish(owner, ticket);
+        _timer.Timeout += _onTimeout;
+        _timer.Start();
+    }
+
+    private void Finish(Workshop owner, InstallTicket ticket)
+    {
+        var result = owner.Finish(ticket);
+        if (result == Outcome.Ignored)
+            return;
+        CancelTimeout();
+        if (result == Outcome.Retry)
+        {
+            Render("Сохранение не удалось. Повторите установку.");
+            return;
+        }
+        Render();
+        EmitSignal(SignalName.PartInstalled, owner.State.Count);
+    }
+
+    private void CancelTimeout()
+    {
+        if (_onTimeout == null)
+            return;
+        _timer.Stop();
+        _timer.Timeout -= _onTimeout;
+        _onTimeout = null;
+    }
+
+    private void OnCancel()
+    {
+        CancelTimeout();
+        if (_work?.Cancel() == true)
+            Render();
+    }
+
+    public override void _Notification(int what)
+    {
+        if (what == NotificationApplicationFocusOut && Current?.Mode == Mode.Installing)
+            OnCancel();
+    }
+
+    private void OnRestart()
+    {
+        if (Current?.Mode != Mode.Complete)
+            return;
+        _work?.Dispose();
+        _progress = new MemoryProgress();
+        _work = new Workshop(Parts, _progress);
+        Render();
+    }
+
+    private void Render(string message = "")
+    {
+        if (Current is not { } state)
+            return;
+        string part = state.NextPart switch
+        {
+            "frame" => "Шасси",
+            "wheels" => "Колёса",
+            "cab" => "Кабина",
+            _ => ""
+        };
+        View.Render(state, part, message);
+    }
+}

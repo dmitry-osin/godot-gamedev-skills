@@ -1,0 +1,36 @@
+// Author: Dmitry Osin
+using System;
+using Godot;
+using Map = Godot.Collections.Dictionary;
+
+public partial class ManagedProbe : RefCounted
+{
+    private long[] _allocated = Array.Empty<long>();
+    private long[] _heap = Array.Empty<long>();
+    private long[][] _collections = Array.Empty<long[]>();
+
+    public void Allocate(int length)
+    {
+        _allocated = new long[length];
+        _heap = new long[length];
+        _collections = new long[GC.MaxGeneration + 1][];
+        for (int i = 0; i < _collections.Length; i++)
+            _collections[i] = new long[length];
+    }
+
+    public void Capture(int index)
+    {
+        _allocated[index] = GC.GetTotalAllocatedBytes(false);
+        _heap[index] = GC.GetTotalMemory(false);
+        for (int i = 0; i < _collections.Length; i++)
+            _collections[i][index] = GC.CollectionCount(i);
+    }
+
+    public Map Finish()
+    {
+        var result = new Map { ["allocated_bytes"] = _allocated, ["heap_bytes"] = _heap };
+        for (int i = 0; i < _collections.Length; i++)
+            result[$"gc_gen{i}"] = _collections[i];
+        return result;
+    }
+}

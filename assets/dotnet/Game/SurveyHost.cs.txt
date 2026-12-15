@@ -1,0 +1,113 @@
+// Author: Dmitry Osin
+using Godot;
+using Atlas.Core;
+
+namespace Atlas;
+
+public partial class SurveyHost : Control
+{
+    [Export] public Color RidgeColor { get; set; } = new("78eed3");
+    [Signal] public delegate void SectorReadyEventHandler(int count);
+    private Survey _survey = new();
+    private Control? _view;
+    private ShellPort? _port;
+    private Vector2[] _ridge = System.Array.Empty<Vector2>();
+    private Screen _screen = Screen.Menu;
+    internal Options Settings { get; private set; } = new(true, true, 70, 20);
+    internal int Count => _survey.Count;
+    internal int Samples => _ridge.Length;
+    internal Phase State => _survey.State;
+
+    public override void _EnterTree()
+    {
+        SetProcess(false);
+        _view ??= ShellPort.Create();
+        _port = new ShellPort(_view, Navigate, Apply, StartScan, ReturnFromMenu);
+        _port.SetOptions(Settings);
+        _port.Progress(Count, Survey.Limit);
+        Resized += ProjectProfile;
+    }
+
+    public override void _Ready()
+    {
+        AddChild(_view!);
+        ProjectProfile();
+    }
+
+    public override void _ExitTree()
+    {
+        StopScan();
+        Resized -= ProjectProfile;
+        _port?.Dispose();
+        _port = null;
+    }
+
+    public override void _Notification(int what)
+    {
+        if (what == NotificationApplicationFocusOut && _screen == Screen.Play)
+            _port?.Pause();
+    }
+
+    private void Apply(Options value) => Settings = value;
+    private void ReturnFromMenu() => GetTree().Quit();
+
+    private void Navigate(Screen next)
+    {
+        _screen = next;
+        if (next != Screen.Play)
+            StopScan();
+        if (next != Screen.Menu)
+            return;
+        _survey.Dispose();
+        _survey = new Survey();
+        _port?.Progress(0, Survey.Limit);
+        ProjectProfile();
+    }
+
+    private void StartScan()
+    {
+        if (_screen == Screen.Play && _survey.Start(Settings.Samples))
+            SetProcess(true);
+    }
+
+    private void StopScan()
+    {
+        SetProcess(false);
+        _survey.Cancel();
+    }
+
+    public override void _Process(double delta)
+    {
+        var update = _survey.Poll();
+        if (update == Update.None)
+            return;
+        SetProcess(false);
+        if (update == Update.Failed)
+            GD.PushError(_survey.LastError?.Message ?? "Survey failed");
+        if (update != Update.Applied)
+            return;
+        ProjectProfile();
+        _port?.Progress(Count, Survey.Limit);
+        EmitSignal(SignalName.SectorReady, Count);
+    }
+
+    // Rebuild geometry only after a new scan or a resize.
+    private void ProjectProfile()
+    {
+        var heights = _survey.Profile.Span;
+        if (_ridge.Length != heights.Length)
+            _ridge = new Vector2[heights.Length];
+        for (int i = 0; i < heights.Length; i++)
+            _ridge[i] = new Vector2(Size.X * i / (heights.Length - 1), Size.Y * (0.95f - heights[i] * 0.53f));
+        QueueRedraw();
+    }
+
+    public override void _Draw()
+    {
+        DrawRect(new Rect2(Vector2.Zero, Size), new Color("081629"));
+        for (int i = 1; i < 10; i++)
+            DrawLine(new Vector2(0, Size.Y*i/10), new Vector2(Size.X, Size.Y*i/10), new Color("152f46"));
+        if (_ridge.Length > 1)
+            DrawPolyline(_ridge, RidgeColor, 3, true);
+    }
+}

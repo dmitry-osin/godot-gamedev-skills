@@ -1,0 +1,93 @@
+// Author: Dmitry Osin
+using Godot;
+using WorkshopKit.Domain;
+using System;
+
+namespace WorkshopKit.Presentation;
+
+public partial class WorkshopView : VBoxContainer
+{
+    public event Action? PrimaryRequested;
+    public event Action? CancelRequested;
+    public event Action? RestartRequested;
+
+    private readonly Label _title = new() { Text = "МАСТЕРСКАЯ" };
+    private readonly Label _caption = new() { AutowrapMode = TextServer.AutowrapMode.WordSmart };
+    private readonly ProgressBar _progress = new() { ShowPercentage = false };
+    internal readonly Button Primary = new() { Name = "Primary" };
+    internal readonly Button Cancel = new() { Name = "Cancel", Text = "Отменить" };
+    internal readonly Button Restart = new() { Name = "Restart", Text = "Собрать заново" };
+
+    public override void _Ready()
+    {
+        AddThemeConstantOverride("separation", 14);
+        _title.AddThemeFontSizeOverride("font_size", 25);
+        _title.Modulate = new Color("72e4ca");
+        _caption.CustomMinimumSize = new Vector2(0, 60);
+        AddChild(_title);
+        AddChild(_caption);
+        AddChild(_progress);
+        AddCommand(Primary);
+        AddCommand(Cancel);
+        AddCommand(Restart);
+    }
+
+    private void AddCommand(Button button)
+    {
+        button.CustomMinimumSize = new Vector2(0, 52);
+        AddChild(button);
+    }
+
+    public override void _EnterTree()
+    {
+        Primary.Pressed += OnPrimary;
+        Cancel.Pressed += OnCancel;
+        Restart.Pressed += OnRestart;
+    }
+
+    public override void _ExitTree()
+    {
+        Primary.Pressed -= OnPrimary;
+        Cancel.Pressed -= OnCancel;
+        Restart.Pressed -= OnRestart;
+    }
+
+    private void OnPrimary() => PrimaryRequested?.Invoke();
+    private void OnCancel() => CancelRequested?.Invoke();
+    private void OnRestart() => RestartRequested?.Invoke();
+
+    public void Render(Snapshot state, string partName, string message = "")
+    {
+        _progress.MaxValue = state.Total;
+        _progress.Value = state.Count;
+        var done = state.Mode == Mode.Complete;
+        var label = done ? "Готово" : partName;
+        _caption.Text = $"{state.Count} / {state.Total}     {label}\n{message}";
+        Primary.Text = Caption(state.Mode);
+        Primary.Visible = !done;
+        Primary.Disabled = state.Mode is Mode.Installing or Mode.Dragging;
+        Cancel.Visible = state.Mode is Mode.Selected or Mode.Dragging or Mode.Installing;
+        Restart.Visible = done;
+        if (IsInsideTree())
+            FocusCommand();
+    }
+
+    private void FocusCommand()
+    {
+        if (Restart.Visible)
+            Restart.GrabFocus();
+        else if (Primary.Disabled)
+            Cancel.GrabFocus();
+        else
+            Primary.GrabFocus();
+    }
+
+    private static string Caption(Mode mode) => mode switch
+    {
+        Mode.Ready => "Выбрать деталь",
+        Mode.Selected => "Установить",
+        Mode.Installing => "Установка…",
+        Mode.Dragging => "Перенос…",
+        _ => "Готово"
+    };
+}

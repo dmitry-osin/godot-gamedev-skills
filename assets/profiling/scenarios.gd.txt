@@ -1,0 +1,60 @@
+extends RefCounted
+## Scripted actions shared by the standalone samples. Author: Dmitry Osin.
+
+var game: Node
+var scenario: String
+var events: Array = []
+
+
+func _init(target: Node, name: String) -> void:
+	game = target
+	scenario = name
+
+
+func waiting() -> bool:
+	return scenario == "cars" and game.get("_splash_active") == true
+
+
+func _press(name: String) -> bool:
+	var button := game.find_child(name, true, false) as Button
+	if not button or not button.is_visible_in_tree() or button.disabled:
+		return false
+	button.pressed.emit()
+	return true
+
+
+func _cars(step: int) -> bool:
+	if step == 0:
+		if not game.has_method("show_game"):
+			return false
+		game.call("show_game", 0)
+		return game.get("_game") != null
+	var screen: Node = game.get("_game")
+	if not screen:
+		return false
+	screen.call("_on_hint_pressed")
+	screen.call("_install_selected")
+	return screen.get("installed").size() == step
+
+
+func advance(index: int, frames: int) -> bool:
+	if scenario == "main":
+		return true
+	var step := [0, frames / 4, frames / 2, 3 * frames / 4].find(index)
+	if step == -1:
+		return true
+	events.append([index, step])
+	if scenario == "cars":
+		return _cars(step)
+	return _press("Start" if step == 0 else "Action")
+
+
+func complete() -> bool:
+	if scenario == "main":
+		return is_instance_valid(game) and game.is_inside_tree()
+	if events.size() != 4:
+		return false
+	if scenario == "cars":
+		return game.get("_game").get("installed").size() == 3
+	var bar := game.find_child("Progress", true, false) as ProgressBar
+	return bar != null and bar.value == 3
