@@ -18,6 +18,9 @@ class Step:
     args: tuple
     marker: str = ''
     tool: str = 'godot'
+    display: str = 'headless'
+    resolution: str = ''
+    match: str = 'builtin'
 
 
 def install_probe(root, suite):
@@ -79,7 +82,7 @@ def editor_step(root):
     return Step('editor_scan',('--editor','--max-fps','30','--quit-after','90'))
 
 
-def plan(root,suite,scene,csproj):
+def plan(root,suite,scene,csproj,cases=None):
     read_config(root)
     projects = sorted(p.name for p in root.glob('*.csproj'))
     steps = []
@@ -88,7 +91,7 @@ def plan(root,suite,scene,csproj):
         require(selected in projects and not selected.startswith('-'),'Specify one root --csproj')
         steps.append(Step('build',('build',selected,'-c','Debug','-warnaserror','-v:q'),tool='dotnet'))
     steps.append(editor_step(root))
-    checks = runtime_steps(suite,scene)
+    checks = runtime_steps(suite,scene) if cases is None else cases
     if suite=='scene':
         require((root/scene[6:]).is_file(),'Test scene not found')
     return steps+checks

@@ -10,6 +10,8 @@ from quality_report import destination, encode, EXIT, outcome, publish
 from quality_runtime import run
 from quality_scan import policy, scan
 from quality_suites import SUITES
+from quality_cases import CUSTOM, add_options, cases
+from quality_report import decisions, finish_decisions
 
 INVALID = (OSError,ValueError,TypeError,KeyError,AttributeError,ImportError,OverflowError)
 
@@ -28,7 +30,11 @@ def options():
         parser.add_argument('--project-id',required=True)
         parser.add_argument('--policy',type=Path)
     for parser in (test,check):
-        parser.add_argument('--suite',choices=SUITES,required=parser==test)
+        parser.allow_abbrev = False
+        parser.add_argument('--suite',choices=SUITES+CUSTOM,required=parser==test)
+        add_options(parser)
+        parser.add_argument('--skip', action='append', default=[], metavar='TOOL=REASON',
+                            help='Document an unselected alternative, never disable a step')
         parser.add_argument('--isolate-android-run',action='store_true',
                             help='Detach runnable Android presets only during editor preparation in the copy')
         parser.add_argument('--engine',default=None)
@@ -39,7 +45,12 @@ def options():
         parser.add_argument('--timeout',type=int,default=None)
     check.add_argument('--baseline',type=Path)
     check.add_argument('--performance',type=Path,nargs=2,metavar=('BASE','NEW'))
-    args = cli.parse_args()
+    argv = sys.argv[1:]
+    split = argv.index('--') if '--' in argv else len(argv)
+    args = cli.parse_args(argv[:split])
+    args.user_args = argv[split+1:] if split < len(argv) else None
+    if args.mode == 'baseline' and args.user_args is not None:
+        cli.error('Script arguments require --suite script')
     args.workspace = getattr(args,'workspace',None)
     if getattr(args,'scene',None) and getattr(args,'suite',None)!='scene':
         cli.error('Use --suite scene with --scene')
@@ -85,7 +96,9 @@ def performance(args,result):
 def validate_request(args):
     if args.mode=='baseline':
         return
+    args.cases = cases(args)
     if not args.suite:
+        require(not args.skip, '--skip requires --suite')
         flags = ('engine','dotnet','timeout','csproj','workspace')
         require(not args.isolate_android_run and all(getattr(args,k) is None for k in flags),'Runtime options require --suite')
         return
@@ -97,6 +110,8 @@ def validate_request(args):
 
 def collect(args,result):
     validate_request(args)
+    if getattr(args, 'suite', None):
+        result['decisions'] = decisions(args)
     baseline = None
     if args.mode!='test':
         baseline = review(args,result)
@@ -122,6 +137,7 @@ def main():
             step(result,'write','NOT_RUN','Preview only')
     except INVALID as exc:
         step(result,'input','BLOCKED',str(exc))
+    finish_decisions(result)
     result['status'] = outcome(result['steps'])
     if dest and args.apply:
         try:

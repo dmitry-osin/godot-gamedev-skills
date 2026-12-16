@@ -32,7 +32,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def read_url(url, limit=4_000_000):
-    request = Request(url, headers={'User-Agent':'GodotGameDev/0.9.2'})
+    request = Request(url, headers={'User-Agent':'GodotGameDev/0.9.3'})
     with build_opener(NoRedirect).open(request, timeout=15) as result:
         body = result.read(limit + 1)
     if not body or len(body) > limit:

@@ -1,0 +1,35 @@
+[
+  {
+    "suite": "boot"
+  },
+  {
+    "id": "standard",
+    "suite": "script",
+    "script": "res://tests/play.gd",
+    "args": [
+      "--workshop-test"
+    ],
+    "expect": "PASS all 29 levels, 188 placements, both gestures, cancel, restart, replay, settings"
+  },
+  {
+    "id": "wide",
+    "suite": "script",
+    "script": "res://tests/play.gd",
+    "args": [
+      "--workshop-test",
+      "--wide"
+    ],
+    "expect": "PASS all 29 levels, 188 placements, both gestures, cancel, restart, replay, settings"
+  },
+  {
+    "id": "edges",
+    "suite": "script",
+    "script": "res://tests/edges.gd",
+    "args": [
+      "--workshop-test"
+    ],
+    "display": "windowed",
+    "resolution": "1280x573",
+    "expect": "PASS background and controls"
+  }
+]

@@ -6,11 +6,13 @@ import re
 import shutil
 import subprocess
 import tempfile
+import sys
 import time
 import uuid
 from benchmark import ignored, require
 from quality_presets import apply_edits, isolated_editor, preview, records, string_value
 from quality_suites import install_probe, plan
+from quality_cases import script_path
 
 
 def process_lines(stream):
@@ -23,7 +25,10 @@ def marker_line(step, log):
     if not step.marker:
         return None
     for line in process_lines(log):
-        if step.marker=='orbit_json':
+        if step.match != 'builtin':
+            if (line.startswith(step.marker) if step.match=='prefix' else line==step.marker):
+                return line[:250]
+        elif step.marker=='orbit_json':
             if orbit_pass(line):
                 return line
         elif matches(line,step.marker):
@@ -92,6 +97,12 @@ def evaluate(step,code,log,stderr=''):
     error = first_error(log) or first_error(stderr)
     if stderr:
         log += '\n' + stderr
+    if step.match != 'builtin' and not error:
+        error = next((line for line in process_lines(log) if re.match(r'^\s*FAIL(?:$|\s|:)',line)), None)
+    if step.display == 'windowed' and (code or error) and any(token in log.lower() for token in (
+            'can\'t open display', 'cannot open display', 'could not open display',
+            'unable to open display', 'unable to create display server', 'failed to initialize display server')):
+        return dict(name=step.name,status='BLOCKED',exit_code=code,message='Display unavailable',tail=log[-1200:])
     if code or error or (step.marker and not marker):
         detail = error or ('Exit '+str(code) if code else 'Missing success marker')
         status = 'BLOCKED' if step.name in ('editor_scan','import') or code<0 else 'FAIL'
@@ -107,6 +118,18 @@ def executable(name):
     return str(Path(found).resolve())
 
 
+def display_available(env):
+    if os.name == 'nt':
+        import ctypes
+        desktop = ctypes.windll.user32.OpenInputDesktop
+        desktop.restype = ctypes.c_void_p
+        handle = desktop(0, False, 1)
+        if handle:
+            ctypes.windll.user32.CloseDesktop(ctypes.c_void_p(handle))
+        return bool(handle)
+    return sys.platform == 'darwin' or bool(env.get('DISPLAY') or env.get('WAYLAND_DISPLAY'))
+
+
 def process_options(step,args,root,env):
     if step.tool=='dotnet':
         return [executable(args.dotnet)],env
@@ -115,7 +138,12 @@ def process_options(step,args,root,env):
                     XDG_STATE_HOME=str(home/'state'))
     if os.name=='nt':
         isolated.update(APPDATA=str(home/'data'),LOCALAPPDATA=str(home/'local'))
-    return [executable(args.engine),'--headless','--path',str(root)],isolated
+    if step.display == 'windowed':
+        require(display_available(env), 'Display unavailable')
+    cmd = [executable(args.engine),'--'+step.display,'--path',str(root)]
+    if step.resolution:
+        cmd.extend(['--resolution',step.resolution])
+    return cmd,isolated
 
 
 def execute(step,args,root,env):
@@ -128,7 +156,8 @@ def execute(step,args,root,env):
         result = evaluate(step,p.returncode,p.stdout.replace(str(root),'<game>'),
                           (p.stderr or '').replace(str(root),'<game>'))
     except subprocess.TimeoutExpired:
-        result = dict(name=step.name,status='BLOCKED',message='Timeout')
+        status = 'BLOCKED' if step.match == 'builtin' else 'FAIL'
+        result = dict(name=step.name,status=status,message='Timeout')
     except (OSError,ValueError) as exc:
         result = dict(name=step.name,status='BLOCKED',message=str(exc))
     result['seconds'] = round(time.monotonic()-start,3)
@@ -148,6 +177,27 @@ def editor_result(step, args, root, env, temp):
         result.update(status='BLOCKED', message=message)
     result['android_run'] = info
     return result
+
+
+def private_copy(base, names):
+    for name in names:
+        path = Path(base)/name
+        require(not path.is_symlink() and not path.is_junction(), 'Linked path in prepared workspace')
+    return ()
+
+
+def run_case(step,args,root,env,temp):
+    if step.match != 'builtin':
+        script_path(root,step.args[1])
+    if getattr(args, 'suite', None) != 'matrix':
+        return execute(step,args,root,env)
+    with tempfile.TemporaryDirectory(dir=temp) as folder:
+        home = Path(folder)
+        workspace = temp/'workspace'
+        shutil.copytree(workspace,home/'workspace',ignore=private_copy)
+        project = home/'workspace'/root.relative_to(workspace)
+        isolate(project,None)
+        return execute(step,args,project,dict(env,XDG_DATA_HOME=str(home/'data')))
 
 
 def perform(args, root, steps, temp):
@@ -170,6 +220,11 @@ def perform(args, root, steps, temp):
                 continue
         if args.isolate_android_run and step.name in ('import', 'editor_scan'):
             results.append(editor_result(step, args, root, env, temp))
+        elif step.name=='boot' or step.match!='builtin':
+            try:
+                results.append(run_case(step,args,root,env,temp))
+            except (OSError,ValueError) as exc:
+                results.append(dict(name=step.name,status='BLOCKED',message=str(exc)))
         else:
             results.append(execute(step,args,root,env))
     return results
@@ -277,7 +332,7 @@ def run(args, report=None):
     relative = project.relative_to(workspace)
     require(workspace!=Path(workspace.anchor),'Select a project workspace')
     require(1<=args.timeout<=1800,'Use a timeout from 1 to 1800 seconds')
-    steps = plan(project,args.suite,args.scene,args.csproj)
+    steps = plan(project,args.suite,args.scene,args.csproj,getattr(args,'cases',None))
     if report is not None:
         report.update(runtime_targets(steps))
     if not args.apply:
@@ -291,5 +346,5 @@ def run(args, report=None):
         require(not temp.is_relative_to(workspace),'Temporary folder is inside source')
         shutil.copytree(workspace,temp/'workspace',ignore=ignored)
         root = temp/'workspace'/relative
-        isolate(root,args.suite)
+        isolate(root,'boot' if any(s.name=='boot' for s in steps) else args.suite)
         return perform(args,root,steps,temp)

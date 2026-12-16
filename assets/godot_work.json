@@ -32,6 +32,18 @@
           "check": "pause2"
         }
       ]
+    },
+    {
+      "id": "AC-3",
+      "expected": "Главная сцена запускается и остаётся активной после 60 кадров.",
+      "checks": [
+        {
+          "type": "command",
+          "task": "PAUSE",
+          "profile": "local",
+          "check": "boot"
+        }
+      ]
     }
   ],
   "tasks": [
