@@ -165,6 +165,143 @@ class Presets(unittest.TestCase):
                     expected = data.replace(b'Android="Phone"',b'') if pad in ' \t' else data
                     self.assertEqual(detached(data),expected)
 
+    def test_exponent_boundary(self):
+        for number in (b'1e',b'1E-',b'-2.5e+',b'3.e',b'1e0',b'-1.0E-2'):
+            with self.subTest(number=number):
+                prefix = b'[runnable_presets]\r\nOther='+number
+                suffix = b'2a=42 ; keep\r\n'+ANDROID
+                data = prefix+b'Android="Phone"'+suffix
+                self.path.write_bytes(data)
+                self.assertEqual(preview(self.root)['action'],'planned')
+                with self.scope():
+                    self.assertEqual(self.path.read_bytes(),prefix+b' '+suffix)
+                self.assertEqual(self.path.read_bytes(),data)
+        for prefix in (b'1 e',b'1e0e',b'1E-2E+'):
+            data = ACTIVE.replace(b'Android=',b'Other='+prefix+b'Android=')
+            self.assertEqual(detached(data),data)
+        with self.assertRaises(ValueError):
+            detached(BINDING+b'Other=1eAndroid="Other"\n'+ANDROID)
+
+    def test_section_bom(self):
+        bom = b'\xef\xbb\xbf'
+        for section in (b'runnable_presets',b'preset.0'):
+            for prefix,active in [(bom,True),(bom+b' \t',True),(b' '+bom,False),(bom+bom,False)]:
+                with self.subTest(section=section,prefix=prefix):
+                    data = bom+ACTIVE.replace(b'['+section,b'['+prefix+section)
+                    self.assertEqual(detached(data),data.replace(b'Android="Phone"',b'') if active else data)
+        legacy = ANDROID.replace(b'[',b'['+bom)+b'runnable=true'
+        self.assertEqual(detached(legacy),legacy.replace(b'true',b'false'))
+        with self.assertRaises(ValueError):
+            detached(ACTIVE+b'['+bom+b'runnable_presets]\nAndroid="Other"')
+
+    def test_detach_keeps_record_boundary(self):
+        for suffix in (b'2a',b'e2x',b'2',b'0.1',b'2d'):
+            with self.subTest(suffix=suffix):
+                data = BINDING.replace(b'Android="Phone"',b'Other=1Android="Phone"'+suffix+b'=42')+ANDROID
+                self.path.write_bytes(data)
+                with self.scope():
+                    result = self.path.read_bytes()
+                    self.assertEqual(result,data.replace(b'Android="Phone"',b' '))
+                    self.assertEqual(detached(result),result)
+                self.assertEqual(self.path.read_bytes(),data)
+                self.assertTrue(self.info['restored'])
+
+    def test_closing_punctuation_in_keys(self):
+        for key in (b')value',b'}value'):
+            for binding in (b'',BINDING):
+                with self.subTest(key=key,binding=binding):
+                    data = binding+ANDROID+b'[preset.0.options]\n'+key+b'=42\n'
+                    self.assertEqual(detached(data),data.replace(b'Android="Phone"',b''))
+        for suffix in (b'x=1)',b'x=1}',b'x=(1]',b'x=[1)',b'x={1:2]'):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                detached(ACTIVE+suffix)
+
+    def test_square_brackets_in_bare_keys(self):
+        from quality_presets import records
+        for key in (']k','k[more','k[more]','k[',']','"]k"','"k[more"'):
+            with self.subTest(key=key):
+                entry = key+'=42'
+                self.assertEqual([(r.key,r.raw) for r in records(entry)],[(key.strip('"'),'42')])
+                for binding in (b'',BINDING):
+                    data = binding+ANDROID+b'[preset.0.options]\n'+entry.encode()+b'\n'
+                    self.path.write_bytes(data)
+                    with self.scope():
+                        self.assertEqual(self.path.read_bytes(),data.replace(b'Android="Phone"',b''))
+                    self.assertEqual(self.path.read_bytes(),data)
+
+    def test_bracket_section_boundary(self):
+        from quality_presets import records
+        for text,section,key in [('x=1]k=42','first',']k'), ('x=1[other]k=42','other','k'),
+                                 ('x=1]\n[other]\nk=42','first','][other]k'),
+                                 ('k[other]more=42','first','k[other]more')]:
+            with self.subTest(text=text):
+                last = list(records('[first]'+text))[-1]
+                self.assertEqual((last.section,last.key,last.raw),(section,key,'42'))
+        for data in (b'x=1]',b'k[more',b'[missing',b'x=[1}',b']k=',b'k[more=]'):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                detached(ACTIVE+data)
+
+    def test_unicode_binding_matches_file_bytes(self):
+        for encoded,decoded in [(r'A\u00c3\u00a9B','AéB'),(r'A\U0000C3\U0000A9B','AéB'),
+                                (r'А\u00f0\u009f\u0098\u0081Б','А😁Б'),
+                                (r'\\u00c3',r'\u005cu00c3'),('\ufeffTest','Test')]:
+            for left,right in [(encoded,decoded),(decoded,encoded)]:
+                for prefix in ('','&'):
+                    with self.subTest(left=left,right=right,prefix=prefix):
+                        binding = ('Android='+prefix+'"'+left+'"').encode()
+                        data = BINDING.replace(b'Android="Phone"',binding)+ANDROID.replace(b'Phone',right.encode())
+                        expected = data.replace(binding,b'')
+                        self.path.write_bytes(data)
+                        self.assertEqual(preview(self.root)['action'],'planned')
+                        with self.scope():
+                            self.assertEqual(self.path.read_bytes(),expected)
+                        self.assertEqual(self.path.read_bytes(),data)
+                        self.assertTrue(self.info['restored'])
+
+    def test_unicode_nonmatch_and_duplicate(self):
+        binding = BINDING.replace(b'Phone',br'A\u00c3\u00a9B')
+        other = ANDROID.replace(b'Phone','AÃ©B'.encode())
+        self.assertEqual(detached(binding+other),binding+other)
+        second = ANDROID.replace(b'preset.0',b'preset.1').replace(b'Phone',br'A\u00c3\u00a9B')
+        with self.assertRaises(ValueError):
+            detached(binding+ANDROID.replace(b'Phone','AéB'.encode())+second)
+
+    def test_unicode_errors_block_before_write(self):
+        for bad in (br'\u0000',br'\U000000',br'\u00e9',br'\u00c0\u0080',br'\u0410',
+                    br'\U01F601',br'\ud83d\ude01',br'\ud800',br'\u00ed\u00a0\u0080'):
+            for old in (b'Phone', b'Android='):
+                with self.subTest(bad=bad,field=old):
+                    data = ACTIVE.replace(old,b'A'+bad+b'B' if old==b'Phone' else b'"'+bad+b'"=')
+                    self.path.write_bytes(data)
+                    with self.assertRaisesRegex(ValueError,'Ambiguous ConfigFile record'):
+                        preview(self.root)
+                    with patch.object(Path,'write_bytes') as write, self.assertRaises(ValueError):
+                        with self.scope():
+                            self.fail('editor started')
+                    write.assert_not_called()
+                    self.assertEqual(self.path.read_bytes(),data)
+
+    def test_configfile_subset_rejects_ambiguous_input(self):
+        cases = [ANDROID+b'[preset.0.options]\nk;more=42\n',
+                 ACTIVE.replace(b'Android=',br'"And\x72oid"=')]
+        for escape in (br'\a',br'\v',br'\?',b"\\'",br'\x01',br'\0',br'\e'):
+            cases.append(ACTIVE.replace(b'Phone',b'A'+escape+b'B'))
+        for data in cases:
+            self.path.write_bytes(data)
+            with self.subTest(data=data):
+                with self.assertRaises(ValueError):
+                    preview(self.root)
+                with self.assertRaises(ValueError), self.scope():
+                    self.fail('unsupported syntax reached the editor')
+                self.assertEqual(self.path.read_bytes(),data)
+
+    def test_configfile_subset_supported_spellings(self):
+        for name in (b'A?B',b"A'B",br'A\\aB',br'A\u003fB',br'A\U00003fB'):
+            with self.subTest(name=name):
+                options = b'[preset.0.options]\n"k;more"=42 ; keep\n'
+                data = ACTIVE.replace(b'Phone',name)+options
+                self.assertEqual(detached(data),b'[runnable_presets]\n\n'+ANDROID.replace(b'Phone',name)+options)
+
     def test_ambiguous_adjacent_records(self):
         for text in ('[runnable_presets]Android="Phone" And roid="Other"',
                      '[preset.0]platform="Android" name="Phone" runnable=true runnable=false',

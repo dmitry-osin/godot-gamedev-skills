@@ -13,7 +13,9 @@ BARE_KEY = str.maketrans('', '', SPACE)
 GAP = re.compile(r'(?:[\x01-\x20]|;[^\n]*(?:\n|\Z))*')
 STRING = re.compile(r'"(?:\\.|[^"\\])*"', re.S)
 TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|[;#][^\n]*|["{}\[\]()]', re.S)
-NUMBER = re.compile(r'-?[0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?')
+# Godot 4.8 consumes e/E and its optional sign even without exponent
+# digits. In x=1eAndroid="Mobile", the next key is Android.
+NUMBER = re.compile(r'-?[0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]*)?')
 IDENTIFIER = re.compile(r'-?[a-zA-Z_][a-zA-Z_0-9]*')
 CLOSE = {'[': ']', '{': '}', '(': ')'}
 PRESET = re.compile(r'preset\.[0-9]+')
@@ -83,9 +85,11 @@ def field_key(text, start):
         require(text.startswith('=',pos) and ';' not in text[end:pos], INVALID)
     else:
         pos = text.find('=',start)
-        require(pos!=-1 and text[start] not in '])}', INVALID)
+        # records() handles '[' at the start of a record. In a bare key
+        # brackets are ordinary characters, including an initial ']'.
+        require(pos!=-1, INVALID)
         bare = text[start:pos]
-        require('"' not in bare and ';' not in bare and '[' not in bare, INVALID)
+        require('"' not in bare and ';' not in bare, INVALID)
         key = bare.translate(BARE_KEY)
     require(key, INVALID)
     return key,pos+1
@@ -103,7 +107,9 @@ def records(text):
         if text[start]=='[':
             close = text.find(']',start+1)
             require(close!=-1, INVALID)
-            section = text[start+1:close].strip(SPACE)
+            # ConfigFile decodes the bytes inside [] before trimming spaces.
+            # Ignore one leading UTF-8 BOM only when comparing section names.
+            section = text[start+1:close].removeprefix('\ufeff').strip(SPACE)
             pos = close+1
             yield Record(section,None,start,pos)
             continue
@@ -131,12 +137,18 @@ def string_value(raw):
         raw = raw[1:]
     require(raw.startswith('"'), INVALID)
     try:
+        # ConfigFile.load unescapes a byte stream, then decodes it as UTF-8.
+        # Latin-1 maps each byte to one character while JSON handles escapes.
+        # Thus literal é and \u00c3\u00a9 produce the same two bytes.
+        raw = raw.encode('utf-8').decode('latin-1')
         raw = re.sub(r'\\\\|\\U([a-fA-F0-9]{6})', unicode_escape, raw)
         value = json.loads(raw, strict=False)
+        require(isinstance(value, str) and '\x00' not in value, INVALID)
+        return value.encode('latin-1').decode('utf-8-sig')
     except ValueError:
+        # Do not guess when Godot would substitute invalid bytes or code points.
         raise ValueError(INVALID) from None
-    require(isinstance(value, str), INVALID)
-    return value
+
 
 
 def fields(text):
@@ -176,17 +188,28 @@ def android_edits(sections):
                 yield flag.value_start, flag.end, 'false'
 
 
+def apply_edits(text, edits):
+    """Preserve the boundary between two Variants when deleting a record."""
+    parts = []
+    cursor = 0
+    for left,right,value in sorted(edits):
+        require(cursor<=left<=right<=len(text), INVALID)
+        parts.append(text[cursor:left])
+        if (not value and left and right<len(text)
+                and text[left-1] not in SPACE+'"])}' and text[right] not in SPACE+'[;'):
+            # Other=1Android="Mobile"2a=42 would otherwise become Other=12a=42.
+            value = ' '
+        parts.append(value)
+        cursor = right
+    parts.append(text[cursor:])
+    return ''.join(parts)
+
+
 def detached(original):
     text = original.decode('utf-8')
     start = int(text.startswith('\ufeff'))
     body = text[start:]
-    parts = [text[:start]]
-    cursor = 0
-    for left, right, value in sorted(android_edits(fields(body))):
-        parts.extend((body[cursor:left], value))
-        cursor = right
-    parts.append(body[cursor:])
-    return ''.join(parts).encode('utf-8')
+    return (text[:start]+apply_edits(body,android_edits(fields(body)))).encode('utf-8')
 
 
 def read_preset(path):

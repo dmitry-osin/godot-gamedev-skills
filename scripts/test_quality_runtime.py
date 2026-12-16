@@ -58,12 +58,18 @@ func _exit_tree():
 
 
 def check(dest, engine, expected, code, suite='scene', android=False, config=CONFIG, override=None, late=False,
-          preset=PRESET):
+          preset=PRESET, autoload=None, action='detached'):
     game = dest/'game'
     game.mkdir(parents=True)
+    if autoload is not None:
+        config += '[autoload]\n'+autoload+'"*res://Telemetry.gd"\n'
+        (game/'Telemetry.gd').write_text('extends Node\nfunc _ready():\n    push_error("custom autoload failed")\n',
+                                         encoding='utf-8')
     if late:
         config = late_override(game)
-    for name,body in [('project.godot',config),('Main.tscn',SCENE),('Test.gd','extends Node\n'+code)]:
+    # Do not let the host convert line breaks inside literal project settings.
+    (game/'project.godot').write_bytes(config.encode('utf-8'))
+    for name,body in [('Main.tscn',SCENE),('Test.gd','extends Node\n'+code)]:
         (game/name).write_text(body,encoding='utf-8')
     if android:
         (game/'export_presets.cfg').write_bytes(preset)
@@ -85,14 +91,42 @@ def check(dest, engine, expected, code, suite='scene', android=False, config=CON
     assert int(ET.parse(dest/'result/junit.xml').getroot().get('failures'))==expected
     if android:
         info = d['steps'][0]['android_run']
-        assert info['action']=='detached' and info['restored'] is True, d
+        assert info['action']==action and info['restored'] is (True if action=='detached' else None), d
         xml = ET.parse(dest/'result/junit.xml').findtext('testcase/system-out')
         assert json.loads(xml)['android_run']==info
     print(dest.name, d['status'], 'as expected',flush=True)
     return d['steps'][-1]
 
 
+def boundary_cases():
+    # Use the same boundaries for diagnostics and Android selection.
+    preset = '[preset.0]\nname="Mobile"\nplatform="Android"\n'
+    for mantissa in ('1','-23','0.5','-1.25','3.'):
+        for exponent in ('e','E','e+','e-','E+','E-','e0','E+2','e-2'):
+            prefix = 'Other='+mantissa+exponent
+            for gap in ('',' ','\r\n','; keep\n'):
+                yield 'settings','[application]\n'+prefix+gap+'run/disable_stderr=true',True
+                yield 'preset','[runnable_presets]\n'+prefix+gap+'Android="Mobile"2a=42\n'+preset,True
+        for suffix in (' e','\tE+','e0e','E-2E-'):
+            prefix = 'Other='+mantissa+suffix
+            yield 'settings','[application]\n'+prefix+'run/disable_stderr=true',False
+            yield 'preset','[runnable_presets]\n'+prefix+'Android="Mobile"\n'+preset,False
+    for left,right,active in [('\ufeff','',True),('\ufeff \t',' ',True),(' \ufeff','',False),
+                              ('\ufeff\ufeff','',False),('','\ufeff',False)]:
+        for section in ('application','runnable_presets','preset.0'):
+            header = '['+left+section+right+']'
+            if section=='application':
+                yield 'settings',header+'\nrun/disable_stderr=true',active
+            else:
+                data = '[runnable_presets]\nAndroid="Mobile"\n'+preset
+                yield 'preset',data.replace('['+section+']',header),active
+    yield 'settings','[app\ufefflication]\nrun/disable_stderr=true',False
+    yield 'preset','[runnable_\ufeffpresets]\nAndroid="Mobile"\n'+preset,False
+    yield 'preset','[runnable_presets]\nAndroid="Mobile"\n'+preset.replace('preset.0','preset.\ufeff0'),False
+
+
 def configfile_cases():
+    yield from boundary_cases()
     # The expected changes are independent of the Python record scanner.
     for prefix in ('', 'x="A" ', 'x="A"', 'x=true ', 'x=1\r', 'x=-1.25e+2 ',
                    'x=Vector2(1,2)', 'x=PackedStringArray("a",";")', 'x=&"tag"',
@@ -102,6 +136,33 @@ def configfile_cases():
         yield 'settings', '[application]'+prefix+'run/disable_stderr=true [other]x=1', True
         yield 'preset', ('[runnable_presets]'+prefix+'Android="Mobile" Next="Keep"\n'
                          '[preset.0]name="Mobile"platform="Android" runnable=true'), True
+    for left,right in [('1','2a'), ('1 ','2a'), ('1',' 2a'), ('1','e2x'), ('1','Next'),
+                       ('1','2'), ('"A"','2a'), ('1','0.1'), ('1','2d')]:
+        yield 'preset', ('[runnable_presets]\nOther='+left+'Android="Mobile"'+right+
+                         '=42\n[preset.0]\nname="Mobile"\nplatform="Android"'), True
+    for key in (')value','}value'):
+        yield 'preset', '[preset.0]\nname="Mobile"\nplatform="Android"\n[preset.0.options]\n'+key+'=42', False
+    for entry in (']k=42', 'k[more=42', 'x=1]v=42', 'k[more]v=42', 'x=1]\n[other]\nk=42',
+                  '"]k"=42', '"k[more"=42'):
+        yield 'preset', '[preset.0]\nname="Mobile"\nplatform="Android"\n[preset.0.options]\n'+entry, False
+        yield 'preset', '[runnable_presets]\n'+entry+' Android="Mobile"\n[preset.0]name="Mobile"platform="Android"', True
+        yield 'settings', '[application]\n'+entry+' run/disable_stderr=true', True
+    # Load both sides as files. ConfigFile.parse(text) is not the file decoder.
+    for encoded,literal in [(r'A\u00c3\u00a9B','AéB'), (r'A\U0000C3\U0000A9B','AéB'),
+                            (r'А\u00f0\u009F\U000098\u0081Б','А😁Б'), (r'\u00d0\u0090','А'),
+                            (r'\u00e2\u0082\u00ac','€'), (r'\u003f','?'), (r'\U00003f','?'),
+                            (r'\\u00c3',r'\u005cu00c3'), ('\ufeffTest','Test'),
+                            (r'\u00ef\u00bb\u00bfTest','Test'), ('A\ufeffB','A\ufeffB')]:
+        for first,second in [(encoded,literal),(literal,encoded)]:
+            for a,b in [('',''),('&',''),('','&'),('&','&')]:
+                for suffix in ('','!'):
+                    source = (f'[runnable_presets]\nAndroid={a}"{first}"\nOther="Keep"\n'
+                              f'[preset.0]\nname={b}"{second}{suffix}"\nplatform="Android"\n')
+                    yield 'unicode',source,not suffix
+    for target,name in [(r'A\u00c3\u00a9B','AÃ©B'),('AÃ©B',r'A\u00c3\u00a9B'),('é','e\u0301')]:
+        yield 'unicode',f'[runnable_presets]\nAndroid="{target}"\n[preset.0]\nname="{name}"\nplatform="Android"',False
+    for key in ('\ufeffAndroid',r'\u00ef\u00bb\u00bfAndroid',r'And\u0072oid',r'And\U000072oid'):
+        yield 'preset',f'[runnable_presets]\n"{key}"="Mobile"\n[preset.0]\nname="Mobile"\nplatform="Android"',True
     for pad in (' ', '\t', '\u00a0', '\u2002'):
         active = pad in (' ', '\t')
         yield 'settings', '['+pad+'application'+pad+']\nrun/disable_stderr=true\n', active
@@ -118,7 +179,7 @@ def compare_configfile(root, args):
     cases = list(configfile_cases())
     for i,(kind,source,active) in enumerate(cases):
         data = source.encode()
-        result = detached(data) if kind=='preset' else diagnostic_config(source).encode()
+        result = diagnostic_config(source).encode() if kind=='settings' else detached(data)
         assert (data!=result)==active, (kind,source)
         (root/f'{i}-before.cfg').write_bytes(data)
         (root/f'{i}-after.cfg').write_bytes(result)
@@ -132,7 +193,10 @@ func _initialize():
             for section in cfg.get_sections():
                 for key in cfg.get_section_keys(section):
                     fields.append([section,key,var_to_str(cfg.get_value(section,key))])
-            print("CONFIG ",JSON.stringify([i,side,rc,fields]))
+            var match_name = null
+            if cfg.has_section_key("runnable_presets","Android") and cfg.has_section_key("preset.0","name"):
+                match_name = str(cfg.get_value("runnable_presets","Android")) == str(cfg.get_value("preset.0","name"))
+            print("CONFIG ",JSON.stringify([i,side,rc,fields,match_name]))
     quit(0)
 ''' % len(cases),encoding='utf-8')
     env = dict(os.environ,XDG_DATA_HOME=str(root/'data'),GODOT_MCP_RUNTIME='0')
@@ -144,11 +208,22 @@ func _initialize():
     results = {}
     for line in proc.stdout.decode().split('\n'):
         if line.startswith('CONFIG '):
-            i,side,rc,items = json.loads(line[7:])
+            i,side,rc,items,match_name = json.loads(line[7:])
+            if cases[i][0]=='unicode' and side=='before':
+                assert match_name is cases[i][2], (cases[i],items)
             assert rc==0 and (i,side) not in results, (rc,i,side,cases[i])
             results[i,side] = {(s,k):v for s,k,v in items}
     for i,(kind,source,active) in enumerate(cases):
         expected = results[i,'before'].copy()
+        if kind=='settings':
+            assert (expected.get(('application','run/disable_stderr'))=='true')==active, source
+        if kind=='preset':
+            selected = (expected.get(('runnable_presets','Android'))=='"Mobile"' and
+                        expected.get(('preset.0','name'))=='"Mobile"' and
+                        expected.get(('preset.0','platform'))=='"Android"')
+            assert selected==active, source
+        if active and kind=='unicode':
+            expected.pop(('runnable_presets','Android'))
         if active and kind=='preset':
             assert expected.pop(('runnable_presets','Android'))=='"Mobile"'
             if ('preset.0','runnable') in expected:
@@ -160,6 +235,29 @@ func _initialize():
     print('ConfigFile pairs',len(cases),'PASS',flush=True)
 
 
+def check_profile_bytes(base,engine):
+    for label,record,expected in [
+            ('crlf','state="Broken\r\nHere"','Broken\r\nHere'),
+            ('lf','state="Broken\nHere"','Broken\nHere'),
+            ('cr','state="Broken\rHere"','Broken\rHere'),
+            ('escaped',r'state="Broken\r\nHere"','Broken\r\nHere'),
+            ('comment','state="Broken" ; text\rstate="Good"','Broken'),
+            ('clean','state="Good\r\nHere"','Good\r\nHere')]:
+        eol = '\r\n' if label in ('crlf','clean') else '\n'
+        config = CONFIG.replace('\n',eol)+'[vehicle]'+eol+record+eol
+        code = ('func _ready():\n'
+                '    var value = ProjectSettings.get_setting("vehicle/state", "")\n'
+                f'    if value.to_utf8_buffer().hex_encode() != "{expected.encode().hex()}":\n'
+                '        get_tree().quit(2)\n        return\n'
+                '    if value.begins_with("Broken"):\n        push_error("original state error")\n'
+                '    print("QUALITY PASS scene")\n    get_tree().quit(0)\n')
+        step = check(base/('bytes-'+label),engine,int(label!='clean'),code,
+                     config=config,android=label in ('crlf','comment','clean'))
+        assert step['exit_code']==0, step
+        if label!='clean':
+            assert 'original state error' in step['message'], step
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--engine',required=True)
@@ -167,6 +265,7 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         base = Path(temp)
         compare_configfile(base/'configfile',args)
+        check_profile_bytes(base,args.engine)
         check(base/'boot',args.engine,0,'','boot')
         good = 'func _ready():\n    print("QUALITY PASS scene")\n    get_tree().quit()\n'
         digest = hashlib.sha256(PRESET).hexdigest()
@@ -175,6 +274,14 @@ def main():
                     '        push_error("Android preset not restored")\n'
                     '    print("QUALITY PASS scene")\n    get_tree().quit()\n')
         check(base/'android',args.engine,0,restored,android=True)
+        for name,action in [('AéB','detached'),('AÃ©B','unchanged')]:
+            preset = PRESET.replace(b'Mobile',br'A\u00c3\u00a9B',1).replace(b'Mobile',name.encode())
+            check(base/('unicode-'+action),args.engine,0,restored.replace(digest,hashlib.sha256(preset).hexdigest()),
+                  android=True,preset=preset,action=action)
+        for label,preset in [('exponent',PRESET.replace(b'Android=',b'Other=1eAndroid=')),
+                             ('section-bom',PRESET.replace(b'[runnable_presets]',b'[\xef\xbb\xbfrunnable_presets]'))]:
+            check(base/('preset-'+label),args.engine,0,restored.replace(digest,hashlib.sha256(preset).hexdigest()),
+                  android=True,preset=preset)
         spaced_preset = PRESET.replace(b'Android=',b'And roid=')
         spaced_hash = hashlib.sha256(spaced_preset).hexdigest()
         check(base/'spaced-preset',args.engine,0,restored.replace(digest,spaced_hash),
@@ -198,12 +305,27 @@ def main():
                            ('same-line','[application]\nconfig/name="A" run/disable_stderr=true')]:
             step = check(base/label,args.engine,1,error,override=text)
             assert step['exit_code']==0 and 'visible failure' in step['message'], step
+        for label,text in [('exponent','[application]\nOther=1erun/disable_stderr=true'),
+                           ('section-bom','[\ufeffapplication]\nrun/disable_stderr=true')]:
+            step = check(base/label,args.engine,1,error,override=text,android=True)
+            assert step['exit_code']==0 and 'visible failure' in step['message'], step
         inline_config = CONFIG.replace('config/name="Quality Fixture"',
                                        'config/name="A" run/disable_stderr=true fixture/preserved=true')
         verify = error.replace('    push_error','    if not ProjectSettings.get_setting("application/fixture/preserved", false):\n'
                                                 '        get_tree().quit(2)\n        return\n    push_error')
         step = check(base/'adjacent-project',args.engine,1,verify,config=inline_config,android=True)
         assert step['exit_code']==0 and 'visible failure' in step['message'], step
+        for label,extra,key in [('inline','[vehicle] config/name="Broken"','config/name'),
+                                ('other','[vehicle]\nconfig/name="Broken"','config/name'),
+                                ('string','[vehicle]\ndescription="start\nconfig/name=Broken\nend"','description')]:
+            code = good.replace('    print',f'    if "Broken" in str(ProjectSettings.get_setting("vehicle/{key}", "")):\n'
+                                            '        push_error("original setting visible")\n    print')
+            step = check(base/('profile-'+label),args.engine,1,code,config=CONFIG+extra+'\n',android=label!='other')
+            assert step['exit_code']==0 and 'original setting visible' in step['message'], step
+        for label,key in [('spaced','MCPRuntimeServer = '),('tight','MCPRuntimeServer='),
+                          ('quoted','"MCPRuntimeServer" ='),('control','Telemetry =')]:
+            step = check(base/('autoload-'+label),args.engine,1,good,autoload=key,android=label!='tight')
+            assert step['exit_code']==0 and 'custom autoload failed' in step['message'], step
         check(base/'muted-ok',args.engine,0,good,android=True,config=muted)
         joined = good.replace('    print','    printraw("Loading... ")\n    print("QUALITY FAIL expected")\n    print')
         step = check(base/'conflict',args.engine,1,joined,android=True)

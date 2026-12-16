@@ -7,9 +7,10 @@ import shutil
 import subprocess
 import tempfile
 import time
-from benchmark import ignored, read_config, require
-from quality_presets import isolated_editor, preview, records
-from quality_suites import isolate, plan
+import uuid
+from benchmark import ignored, require
+from quality_presets import apply_edits, isolated_editor, preview, records, string_value
+from quality_suites import install_probe, plan
 
 
 def process_lines(stream):
@@ -187,10 +188,16 @@ def diagnostic_config(text):
         if setting == 'application/run/disable_stderr':
             require(record.raw in ('true','false'), 'Expected a boolean for disable_stderr')
             if record.raw == 'true':
-                patches.append((record.value_start,record.end))
-    for start,end in reversed(patches):
-        text = text[:start] + 'false' + text[end:]
-    return text
+                patches.append((record.value_start,record.end,"false"))
+    return apply_edits(text,patches)
+
+
+def write_settings(path, original, updated):
+    """Preserve the UTF-8 BOM and literal line breaks in untouched records."""
+    encoding = 'utf-8-sig' if original.startswith(b'\xef\xbb\xbf') else 'utf-8'
+    payload = updated.encode(encoding)
+    path.write_bytes(payload)
+    require(path.read_bytes()==payload,'Could not verify settings in '+path.name)
 
 
 def enable_diagnostics(root):
@@ -210,9 +217,7 @@ def enable_diagnostics(root):
         except ValueError as exc:
             raise ValueError(f'Cannot ensure stderr in {name}: {exc}') from exc
         if updated != text:
-            payload = updated.encode('utf-8-sig' if data.startswith(b'\xef\xbb\xbf') else 'utf-8')
-            path.write_bytes(payload)
-            require(path.read_bytes()==payload,'Could not verify stderr settings in '+name)
+            write_settings(path,data,updated)
 
 
 def runtime_targets(steps):
@@ -226,26 +231,44 @@ def runtime_targets(steps):
     return targets
 
 
-def separate_project_records(root):
-    """Keep neighbouring settings out of the line-based profile rewrite."""
+def toolkit_autoload(entry):
+    """Only detach the known toolkit singleton, never a project script with the same name."""
+    if entry.section!='autoload' or entry.key!='MCPRuntimeServer':
+        return False
+    try:
+        path = string_value(entry.raw)
+    except ValueError:
+        # Leave unrecognised values for Godot to interpret and diagnose.
+        return False
+    return path=='*res://addons/godot_mcp_toolkit/runtime/mcp_runtime_server.gd'
+
+
+def isolate(root, suite):
+    """Give the disposable project its own profile without editing other records."""
     path = root/'project.godot'
-    text = read_config(root)
-    parts = []
-    end = 0
+    require(path.is_file() and not path.is_symlink() and path.stat().st_nlink==1,
+            'Expected private project.godot')
+    # Text mode turns a CR inside a value or a comment into a line feed.
+    data = path.read_bytes()
+    text = data.decode('utf-8-sig')
+    edits = []
+    application = None
+    profile = {'config/name','config/use_custom_user_dir','config/custom_user_dir_name'}
+    plugin = 'PackedStringArray("res://addons/godot_mcp_toolkit/plugin.cfg")'
     for entry in records(text):
-        gap = text[end:entry.start]
-        parts.append(gap)
-        if end and '\n' not in gap:
-            parts.append('\n')
-        if entry.key is None and entry.section=='application':
-            parts.append('[application]')
-        else:
-            parts.append(text[entry.start:entry.end])
-        end = entry.end
-    parts.append(text[end:])
-    layout = ''.join(parts)
-    if layout!=text:
-        path.write_text(layout,encoding='utf-8',newline='\n')
+        if entry.key is None:
+            if entry.section=='application' and application is None:
+                application = entry.end
+        elif (entry.section=='application' and entry.key in profile) or toolkit_autoload(entry):
+            edits.append((entry.start,entry.end,entry.comment))
+        elif entry.section=='editor_plugins' and entry.key=='enabled' and entry.raw==plugin:
+            edits.append((entry.value_start,entry.end,'PackedStringArray()'))
+    require(application is not None, 'Missing application section')
+    eol = '\r\n' if text.startswith('\r\n',application) else '\n'
+    settings = eol.join(('',f'config/name="Quality-{uuid.uuid4().hex}"','config/use_custom_user_dir=false',''))
+    edits.append((application,application,settings))
+    write_settings(path,data,apply_edits(text,edits))
+    install_probe(root,suite)
 
 
 def run(args, report=None):
@@ -268,6 +291,5 @@ def run(args, report=None):
         require(not temp.is_relative_to(workspace),'Temporary folder is inside source')
         shutil.copytree(workspace,temp/'workspace',ignore=ignored)
         root = temp/'workspace'/relative
-        separate_project_records(root)
         isolate(root,args.suite)
         return perform(args,root,steps,temp)

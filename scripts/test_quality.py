@@ -36,6 +36,102 @@ class Checks(unittest.TestCase):
         p.write_text(source,encoding='utf-8')
         return p
 
+    def test_profile_section_bom(self):
+        from quality_runtime import isolate
+        header = b'\xef\xbb\xbf[\xef\xbb\xbfapplication]\r\n'
+        other = b'[vehicle]\r\nconfig/name="Keep"\r\n'
+        path = self.game/'project.godot'
+        path.write_bytes(header+b'config/name="Old"\r\n'+other)
+        isolate(self.game,'scene')
+        result = path.read_bytes()
+        self.assertTrue(result.startswith(header+b'config/name="Quality-'))
+        self.assertNotIn(b'"Old"',result)
+        self.assertTrue(result.endswith(other))
+
+    def test_profile_preserves_literal_bytes(self):
+        from quality_runtime import enable_diagnostics, isolate
+        path = self.game/'project.godot'
+        override = self.game/'override.cfg'
+        for bom in (b'',b'\xef\xbb\xbf'):
+            for eol in (b'\r\n',b'\n'):
+                for sep in (b'\r\n',b'\r',b'\n',br'\r\n'):
+                    with self.subTest(bom=bom,eol=eol,sep=sep):
+                        header = bom+b'config_version=5'+eol+b'[application]'
+                        body = (b'run/disable_stderr=true'+eol+b'[vehicle]'+eol+
+                                b'state="Broken'+sep+b'Here"'+eol+b'list=["a'+sep+b'b"]'+eol+
+                                b'flag=1 ; note\rflag=2')
+                        path.write_bytes(header+eol+b'config/name="Fixture"'+eol+body)
+                        override.write_bytes(header+eol+body)
+                        isolate(self.game,'scene')
+                        prepared = path.read_bytes()
+                        self.assertTrue(prepared.startswith(header+eol+b'config/name="Quality-'))
+                        self.assertTrue(prepared.endswith(eol+body))
+                        self.assertNotIn(b'"Fixture"',prepared)
+                        enable_diagnostics(self.game)
+                        expected = body.replace(b'stderr=true',b'stderr=false')
+                        self.assertTrue(path.read_bytes().endswith(eol+expected))
+                        self.assertEqual(override.read_bytes(),header+eol+expected)
+
+    def test_profile_checks_write_before_installing_probe(self):
+        from quality_runtime import isolate
+        with patch.object(Path,'write_bytes',return_value=0), self.assertRaises(ValueError):
+            isolate(self.game,'boot')
+        self.assertFalse((self.game/'gd_quality').exists())
+
+    def test_profile_preserves_other_sections_and_strings(self):
+        from quality_runtime import isolate
+        plugin = 'enabled=PackedStringArray("res://addons/godot_mcp_toolkit/plugin.cfg")'
+        for gap in (' ','\n',''):
+            with self.subTest(gap=gap):
+                prefix = '; [application]\n[meta]\ntext="[application]"\n'
+                extra = ('[vehicle]'+gap+'config/name="Broken"\nconfig/use_custom_user_dir=true\n'
+                         'config/custom_user_dir_name="Keep"\nMCPRuntimeServer="Keep"\n'+plugin+
+                         '\ndescription="start\nconfig/name=Broken\nMCPRuntimeServer=Keep\nend"\n')
+                path = self.put('project.godot',prefix+'[application]config/name="Replace"\n'+extra)
+                isolate(self.game,'scene')
+                result = path.read_text(encoding='utf-8')
+                self.assertTrue(result.startswith(prefix+'[application]'))
+                self.assertIn(extra,result)
+                self.assertNotIn('"Replace"',result)
+                self.assertEqual(result.count('config/name="Quality-'),1)
+
+    def test_profile_targets_only_selected_records(self):
+        from quality_runtime import isolate
+        from quality_presets import records
+        path = self.put('project.godot','[ application ]x=1"config/name"="Old"2a=42\n'
+                        'config/use_custom_user_dir=true config/custom_user_dir_name="Old"\n'
+                        '[autoload] MCPRuntimeServer="*res://addons/godot_mcp_toolkit/runtime/mcp_runtime_server.gd" Other="Keep"\n'
+                        '[editor_plugins] enabled = PackedStringArray("res://addons/godot_mcp_toolkit/plugin.cfg")\n')
+        isolate(self.game,'scene')
+        result = path.read_text(encoding='utf-8')
+        self.assertNotIn('"Old"',result)
+        fields = {(r.section,r.key):r.raw for r in records(result) if r.key}
+        self.assertEqual(fields['application','x'],'1')
+        self.assertEqual(fields['application','2a'],'42')
+        self.assertEqual(fields['application','config/use_custom_user_dir'],'false')
+        self.assertEqual(fields['autoload','Other'],'"Keep"')
+        self.assertEqual(fields['editor_plugins','enabled'],'PackedStringArray()')
+
+    def test_autoload_requires_toolkit_name_and_target(self):
+        from quality_runtime import isolate
+        target = '*res://addons/godot_mcp_toolkit/runtime/mcp_runtime_server.gd'
+        prefix = '[application]\nconfig/name="Fixture"\n[autoload]\n'
+        tail = ' ; keep\nOther="*res://Other.gd"\n'
+        for key in ('MCPRuntimeServer=', '"MCPRuntimeServer" = ', 'MCPRuntimeServer = '):
+            for value,remove in [(target,True),(target.replace('server',r's\u0065rver'),True),
+                                 ('*res://Telemetry.gd',False),(target+'.bak',False),
+                                 ('*res://custom/mcp_runtime_server.gd',False)]:
+                with self.subTest(key=key,value=value):
+                    entry = key+'"'+value+'"'
+                    path = self.put('project.godot',prefix+entry+tail)
+                    isolate(self.game,'scene')
+                    result = path.read_text(encoding='utf-8').split('[autoload]\n')[1]
+                    self.assertEqual(result,('' if remove else entry)+tail)
+        entry = 'Telemetry="'+target+'"'
+        path = self.put('project.godot',prefix+entry+tail)
+        isolate(self.game,'scene')
+        self.assertIn(entry+tail,path.read_text(encoding='utf-8'))
+
     def call(self,mode,expected,*args):
         path = self.root/'policy.json'
         path.write_text(json.dumps(self.rules))
@@ -360,6 +456,20 @@ class Results(unittest.TestCase):
                 self.assertEqual(evaluate(step,0,log)['status'],'PASS')
                 self.assertEqual(evaluate(step,0,log+'QUALITY FAIL!')['status'],'FAIL')
                 self.assertEqual(evaluate(step,0,log,'message'+eol+'ERROR: error')['status'],'FAIL')
+
+    def test_diagnostic_number_and_section_boundaries(self):
+        from quality_runtime import diagnostic_config
+        for prefix in ('[application]Other=1e','[application]Other=-0.25E+',
+                       '[\ufeffapplication]','[\ufeff application ]Other=1e-'):
+            with self.subTest(prefix=prefix):
+                data = prefix+'run/disable_stderr.windows=true ; keep\r\n'
+                self.assertEqual(diagnostic_config(data),data.replace('true','false'))
+                with self.assertRaises(ValueError):
+                    diagnostic_config(prefix+'config/project_settings_override="res://other.cfg"')
+        for prefix in ('[application]Other=1 e','[application]Other=1e0e',
+                       '[ \ufeffapplication]','[\ufeff\ufeffapplication]','[application\ufeff]'):
+            data = prefix+'run/disable_stderr=true'
+            self.assertEqual(diagnostic_config(data),data)
 
     def test_adjacent_settings(self):
         from quality_runtime import diagnostic_config
