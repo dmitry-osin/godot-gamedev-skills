@@ -46,6 +46,29 @@ class Presets(unittest.TestCase):
             with self.subTest(data=data):
                 self.assertEqual(detached(data), data)
 
+    def test_quoted_keys_and_string_names(self):
+        for name in (b'"Phone\t1"', b'"Phone\n2"', b'&"Mobile"', b'"A=B"', b'"a\\"b"'):
+            with self.subTest(name=name):
+                key = b'"Android" = '+name
+                extra = b'"custom=flag"=123\n"key\\\"=value"=";#"\n'
+                body = (b'[runnable_presets]\n'+key+b' ; keep\n'+extra+
+                        ANDROID.replace(b'"Phone"',name)+extra)
+                self.assertEqual(detached(body),body.replace(key,b''))
+                self.assertEqual(detached(body.replace(key,b'')),body.replace(key,b''))
+                self.path.write_bytes(body)
+                with self.scope():
+                    self.assertEqual(self.path.read_bytes(),body.replace(key,b''))
+                self.assertEqual(self.path.read_bytes(),body)
+
+    def test_mixed_variant_strings(self):
+        body = BINDING + ANDROID.replace(b'"Phone"',b'&"Phone"')
+        self.assertEqual(detached(body),body.replace(b'Android="Phone"',b''))
+        for data in (ACTIVE+b'"custom=x"bad=1', ACTIVE+b'"name"="Other"',
+                     ACTIVE+b'"broken=x=1', ACTIVE+b'"custom" no assignment',
+                     ACTIVE.replace(b'"Phone"',b'&false')):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                detached(data)
+
     def test_multiline_variants(self):
         extra = (b'export_filter="customized"\r\ncustomized_files={\r\n'
                  b'"res://Main.tscn": 1\r\n}\r\n'
@@ -55,6 +78,104 @@ class Presets(unittest.TestCase):
                 self.assertEqual(detached(data+extra), detached(data)+extra)
         self.assertEqual(detached(ACTIVE+extra+b'runnable=true'),
                          detached(ACTIVE)+extra+b'runnable=false')
+
+    def test_unquoted_key_characters(self):
+        for key in (b'tag#1',b'note(foo',b'tag)',b'note{',b'note}',b'arch-x',b'tag:a'):
+            with self.subTest(key=key):
+                extra = key+b'=42 ; keep # and (\r\n'
+                data = ACTIVE+extra+b'runnable=true # comment'
+                expected = data.replace(b'Android="Phone"',b'').replace(b'true',b'false')
+                self.assertEqual(detached(data),expected)
+                self.assertEqual(detached(ANDROID+extra),ANDROID+extra)
+                self.path.write_bytes(data)
+                with self.scope():
+                    self.assertEqual(self.path.read_bytes(),expected)
+                self.assertEqual(self.path.read_bytes(),data)
+
+    def test_binding_key_spacing(self):
+        for key in (b'Android',b'And roid',b'And\troid',b'And\vroid',b'And\r\nroid',
+                    b'"And\\u0072oid"',b'"And\\U000072oid"'):
+            with self.subTest(key=key):
+                entry = key+b' = "Phone"'
+                src = b'\xef\xbb\xbf[runnable_presets]\r\n  '+entry+b' ; keep\r\n'+ANDROID
+                self.path.write_bytes(src)
+                self.assertEqual(preview(self.root)['action'],'planned')
+                self.assertEqual(self.path.read_bytes(),src)
+                with self.scope():
+                    self.assertEqual(self.path.read_bytes(),src.replace(entry,b''))
+                self.assertEqual(self.path.read_bytes(),src)
+                self.assertTrue(self.info['restored'])
+
+    def test_distinct_and_duplicate_keys(self):
+        for key in ('"And roid"','"And\troid"','And\u00a0roid','And\u2028roid','Android\u00a0'):
+            data = ACTIVE.replace(b'Android=',key.encode()+b'=')
+            with self.subTest(key=key):
+                self.assertEqual(detached(data),data)
+        for data in (ACTIVE.replace(b'Android=',b'And roid="Other"\nAndroid='),
+                     ANDROID+b'run nable=true\nrunnable=false',
+                     ANDROID+b'plat\tform="Windows Desktop"',ANDROID+b'n ame="Other"'):
+            self.path.write_bytes(data)
+            with self.subTest(data=data), self.assertRaises(ValueError), self.scope():
+                self.fail('ambiguous key reached editor')
+            self.assertEqual(self.path.read_bytes(),data)
+
+    def test_escaped_literal_key(self):
+        literal = ACTIVE.replace(b'Android=',br'"And\\U000072oid"=')
+        self.assertEqual(detached(literal),literal)
+        with self.assertRaises(ValueError):
+            detached(ACTIVE.replace(b'Android=',br'"And\UFFFFFFoid"='))
+
+    def test_legacy_key_spacing(self):
+        src = (b'[preset.0]\nn ame="My Phone"\nplat form="Android"\nrun nable=true ; keep\n'
+               b'[preset.1]\nplatform="Windows Desktop"\nrun nable=true')
+        self.path.write_bytes(src)
+        with self.scope():
+            self.assertEqual(self.path.read_bytes(),src.replace(b'true ;',b'false ;'))
+        self.assertEqual(self.path.read_bytes(),src)
+
+    def test_adjacent_entries(self):
+        for other in ('Other="other"', 'Other=true ', 'Other="other"\r', 'n=12 ', '#tag=1 ',
+                      'n=-3.5e+2 ', 'Other=&"s"', 'a=Array[String](["]",";","Android="])',
+                      'a={"Android":"Phone", "v":[Vector2(1,2)]} ', 'a=PackedStringArray() '):
+            with self.subTest(other=other):
+                entry = b'Android="Phone"'
+                prefix = b'\xef\xbb\xbf[runnable_presets] '+other.encode()
+                tail = (b' Next="Keep" ; Android="fake"\r\n[preset.0] name="Phone"'
+                        b'platform="Android" runnable=true [preset.1] platform="Windows Desktop" runnable=true')
+                data = prefix+entry+tail
+                expected = prefix+tail.replace(b'true',b'false',1)
+                self.path.write_bytes(data)
+                self.assertEqual(preview(self.root)['action'],'planned')
+                with self.scope():
+                    self.assertEqual(self.path.read_bytes(),expected)
+                    self.assertEqual(detached(expected),expected)
+                self.assertEqual(self.path.read_bytes(),data)
+                self.assertTrue(self.info['restored'])
+
+    def test_comment_before_binding_value(self):
+        comment = b' ; keep Android="fake"\r\n '
+        data = ACTIVE.replace(b'Android=',b'Android='+comment)
+        self.assertEqual(detached(data),b'[runnable_presets]\n'+comment+b'\n'+ANDROID)
+
+    def test_section_whitespace(self):
+        for pad in (' ', '\t', '\u00a0', '\u2002', '\u2028'):
+            for section in ('runnable_presets','preset.0'):
+                with self.subTest(pad=pad,section=section):
+                    data = ACTIVE.replace(section.encode(),(pad+section+pad).encode())
+                    expected = data.replace(b'Android="Phone"',b'') if pad in ' \t' else data
+                    self.assertEqual(detached(data),expected)
+
+    def test_ambiguous_adjacent_records(self):
+        for text in ('[runnable_presets]Android="Phone" And roid="Other"',
+                     '[preset.0]platform="Android" name="Phone" runnable=true runnable=false',
+                     '[runnable_presets]Other="missing end Android="Phone"',
+                     '[runnable_presets]Other=Array[int]([1,2] Android="Phone"',
+                     '[runnable_presets]Other=unparsed Android="Phone"'):
+            data = text.encode()
+            self.path.write_bytes(data)
+            with self.subTest(text=text), self.assertRaises(ValueError), self.scope():
+                self.fail('unexpected editor call')
+            self.assertEqual(self.path.read_bytes(),data)
 
     def test_malformed_variants(self):
         for suffix in (b'x={\n', b'x=[1}', b'x=Array(1', b'x=1]', b'x={\n"bad": "x\n}'):

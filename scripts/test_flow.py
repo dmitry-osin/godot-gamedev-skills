@@ -1,4 +1,5 @@
 """Offline checks for approval, review, rollback and failure handling. Author: Dmitry Osin."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -150,14 +151,17 @@ class Project(unittest.TestCase):
     def cars_report(self):
         def passed(name,**data):
             return dict(name=name,status='PASS',**data)
-        meta = dict(action='detached',restored=True,sha256='a'*64)
+        preset = b'[preset.0]\nname="Phone"\nplatform="Android"\nrunnable=true\n'
+        (self.root/'export_presets.cfg').write_bytes(preset)
+        meta = dict(action='detached',restored=True,sha256=hashlib.sha256(preset).hexdigest())
         rows = [passed('analysis'),passed('architecture'),passed('quality'),
-                passed('editor_scan',exit_code=0,android_run=meta),
+                passed('import',exit_code=0,android_run=meta),
                 passed('assembly',exit_code=0,marker='QUALITY PASS assembly checks=1415 parts=207 locks=18'),
                 passed('reload',exit_code=0,marker='QUALITY PASS reload checks=21 parts=0 locks=0')]
-        return dict(schema='gd-quality-report-1',suite='cars',mode='check',steps=rows,status='PASS')
+        return dict(schema='gd-quality-report-1',suite='cars',mode='check',steps=rows,status='PASS',
+                    scan=dict(project='sample',errors=[],blockers=[]),comparison=dict(regressions=[]))
 
-    def check_cars(self,report,xml=None,isolated=True):
+    def check_cars(self,report,xml=None,isolated=True,baseline='base'):
         info = dict(project_id='sample',suite='cars',engine=sys.executable,scene=None,csproj=None,dotnet=None)
         if isolated:
             info['isolate_android_run'] = True
@@ -165,16 +169,81 @@ class Project(unittest.TestCase):
         save(self.dest/'report.json',report)
         (self.dest/'junit.xml').write_bytes(xml or junit(report))
         with patch.object(checks.subprocess,'run',return_value=SimpleNamespace(returncode=0)):
-            return checks.check(info,self.root,self.dest,'base')
+            return checks.check(info,self.root,self.dest,baseline)
 
     def test_cars_report_controls(self):
         data = self.cars_report()
         self.assertEqual(self.check_cars(data),data)
         row = data['steps'][3]
         row['android_run'] = dict(action='unchanged',restored=None)
+        path = self.root/'export_presets.cfg'
+        path.write_bytes(path.read_bytes().replace(b'true',b'false'))
+        self.assertEqual(self.check_cars(data),data)
+        path.unlink()
+        row['name'] = 'editor_scan'
         self.assertEqual(self.check_cars(data),data)
         del row['android_run']
         self.assertEqual(self.check_cars(data,isolated=False),data)
+
+    def test_scene_and_build_identity(self):
+        for name in ('First.tscn','Other.tscn','App.csproj','Other.csproj'):
+            (self.root/name).write_text('')
+        data = self.cars_report()
+        data.update(suite='scene',scene='res://First.tscn',csproj='App.csproj')
+        data['steps'][4:] = [dict(name='project_scene',status='PASS',exit_code=0,marker='QUALITY PASS scene')]
+        data['steps'].insert(3,dict(name='build',status='PASS',exit_code=0))
+        info = dict(project_id='sample',suite='scene',engine=sys.executable,scene=data['scene'],
+                    csproj=data['csproj'],dotnet=sys.executable,isolate_android_run=True)
+        self.dest.mkdir()
+        def verify_target(report,xml):
+            save(self.dest/'report.json',report)
+            (self.dest/'junit.xml').write_bytes(xml)
+            with patch.object(checks.subprocess,'run',return_value=SimpleNamespace(returncode=0)):
+                return checks.check(info,self.root,self.dest,'base')
+        self.assertEqual(verify_target(data,junit(data)),data)
+        for key,other in [('scene','res://Other.tscn'),('csproj','Other.csproj')]:
+            wrong = {**data,key:other}
+            missing = data.copy()
+            del missing[key]
+            for report,xml in [(wrong,junit(wrong)),(missing,junit(missing)),(data,junit(wrong))]:
+                with self.subTest(key=key,target=report.get(key)), self.assertRaises(ValueError):
+                    verify_target(report,xml)
+
+    def test_isolation_matches_source(self):
+        for case in ('hash','unchanged','inactive'):
+            data = self.cars_report()
+            row = data['steps'][3]
+            if case=='hash':
+                row['android_run']['sha256'] = '0'*64
+            elif case=='unchanged':
+                row['android_run'] = dict(action='unchanged',restored=None)
+            else:
+                (self.root/'export_presets.cfg').write_bytes(b'')
+                row['android_run']['sha256'] = hashlib.sha256(b'').hexdigest()
+            with self.subTest(case=case),self.assertRaises(ValueError):
+                self.check_cars(data)
+
+    def test_static_evidence(self):
+        for key in ('errors','blockers','regressions','project'):
+            for value in (['finding'],None,'another-project'):
+                data = self.cars_report()
+                obj = data['comparison' if key=='regressions' else 'scan']
+                if value is None:
+                    del obj[key]
+                else:
+                    obj[key] = value
+                with self.subTest(key=key,value=value),self.assertRaises(ValueError):
+                    self.check_cars(data)
+
+    def test_baseline_evidence(self):
+        data = self.cars_report()
+        data.update(mode='baseline',suite=None,steps=data['steps'][:3])
+        data['steps'][2]['name']='baseline'
+        del data['comparison']
+        self.assertEqual(self.check_cars(data,baseline=None),data)
+        data['scan']['errors'] = ['unreadable']
+        with self.assertRaises(ValueError):
+            self.check_cars(data,baseline=None)
 
     def test_isolation_evidence(self):
         data = self.cars_report()
@@ -205,7 +274,7 @@ class Project(unittest.TestCase):
             elif case=='code':
                 rows[-1]['exit_code'] = 1
             else:
-                rows[3]['name'] = 'import'
+                rows[3]['name'] = 'editor_scan'
             with self.subTest(case=case),self.assertRaises(ValueError):
                 self.check_cars(data)
 

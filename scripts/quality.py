@@ -106,7 +106,7 @@ def collect(args,result):
         if outcome(result['steps'])=='BLOCKED' and result['steps']:
             step(result,'runtime','NOT_RUN','Incomplete analysis')
         else:
-            result['steps'].extend(run(args))
+            result['steps'].extend(run(args,result))
     return baseline
 
 

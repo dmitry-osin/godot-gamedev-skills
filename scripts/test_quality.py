@@ -210,6 +210,66 @@ class Checks(unittest.TestCase):
         self.assertEqual(report['steps'][0]['android_run']['action'],'blocked')
         self.assertEqual(report['steps'][1]['status'],'NOT_RUN')
 
+    def test_stderr_in_private_copy(self):
+        from quality_runtime import run
+        config = self.game/'project.godot'
+        config.write_text('[application]\nconfig/name="Fixture"\nrun/disable_stderr=true\n'
+                          'run/disable_stderr.windows=true\n; run/disable_stderr=true\n'
+                          'config/description="text\nrun/disable_stderr=true\nend"\n')
+        override = self.put('override.cfg','[application]\n"run/disable_stderr.debug" = true ; keep\n')
+        before = (config.read_bytes(),override.read_bytes())
+        def inspect(step,args,root,*unused):
+            data = (root/config.name).read_text()
+            self.assertIn('\nrun/disable_stderr=false\n',data)
+            self.assertIn('run/disable_stderr.windows=false',data)
+            self.assertIn('; run/disable_stderr=true',data)
+            self.assertIn('"text\nrun/disable_stderr=true\nend"',data)
+            self.assertIn('"run/disable_stderr.debug" = false ; keep',(root/override.name).read_text())
+            return dict(name=step.name,status='PASS')
+        args = SimpleNamespace(project=self.game, workspace=None, timeout=1, suite='scene',
+                               scene='res://Main.tscn',csproj=None,apply=True,isolate_android_run=False)
+        self.put('Main.tscn','[gd_scene format=3]')
+        with patch('quality_runtime.execute',side_effect=inspect) as mocked:
+            run(args)
+            self.assertEqual(mocked.call_count,2)
+        self.assertEqual(before,(config.read_bytes(),override.read_bytes()))
+
+    def test_profile_preserves_adjacent_settings(self):
+        from quality_runtime import run
+        original = (b'[ application ]config/name="A" run/main_scene="res://Main.tscn" '
+                    b'run/disable_stderr=true\n[other]name="B"')
+        path = self.game/'project.godot'
+        path.write_bytes(original)
+        self.put('Main.tscn','[gd_scene format=3]')
+        args = SimpleNamespace(project=self.game, workspace=None, timeout=1, suite='scene',
+                               scene='res://Main.tscn',csproj=None,apply=True,isolate_android_run=False)
+        def inspect(step,args,root,*unused):
+            data = (root/path.name).read_text()
+            self.assertIn('run/main_scene="res://Main.tscn"',data)
+            self.assertIn('run/disable_stderr=false',data)
+            self.assertIn('config/name="Quality-',data)
+            self.assertIn('name="B"',data)
+            return dict(name=step.name,status='PASS')
+        with patch('quality_runtime.execute',side_effect=inspect):
+            self.assertEqual([s['status'] for s in run(args)],['PASS','PASS'])
+        self.assertEqual(path.read_bytes(),original)
+
+    def test_unknown_stderr_settings_block(self):
+        for setting in ('run/disable_stderr=1','config/project_settings_override="res://other.cfg"'):
+            with self.subTest(setting=setting):
+                path = self.put('override.cfg','[application]\n'+setting)
+                original = path.read_bytes()
+                report = self.call('test',2,'--suite','boot','--apply','--engine','no-such-engine-479')
+                self.assertIn('stderr in override.cfg',report['steps'][0]['message'])
+                self.assertEqual(original,path.read_bytes())
+
+    def test_target_identity(self):
+        self.put('Main.tscn','[gd_scene format=3]')
+        self.put('Demo.csproj','<Project/>')
+        result = self.call('test',3,'--suite','scene','--scene','res://Main.tscn')
+        self.assertEqual(result.get('scene'),'res://Main.tscn')
+        self.assertEqual(result.get('csproj'),'Demo.csproj')
+
     def test_missing_scene(self):
         self.call('test',2,'--suite','scene','--scene','res://missing.tscn')
 
@@ -235,6 +295,186 @@ class Results(unittest.TestCase):
                          (0,s.marker+'\nSCRIPT ERROR: bad'),(0,'prefix '+s.marker)]:
             self.assertEqual(evaluate(s,code,log)['status'],'FAIL')
         self.assertIsNone(evaluate(Step('import',()),1,'bad')['marker'])
+
+    def test_conflicting_markers(self):
+        step = Step('scene',(), 'QUALITY PASS scene')
+        for prefix in ('','Loading... ','[90%]','progress: \x1b[31m'):
+            line = prefix+'QUALITY FAIL expected\x1b[0m'
+            with self.subTest(prefix=prefix):
+                for out,err in ((line+'\n'+step.marker,''),(step.marker+'\n'+line,''),(step.marker,line)):
+                    result = evaluate(step,0,out,err)
+                    self.assertEqual(result['status'],'FAIL')
+                    self.assertIn('QUALITY FAIL',result['message'])
+                self.assertEqual(evaluate(Step('import',()),0,line)['status'],'BLOCKED')
+
+    def test_marker_boundaries(self):
+        step = Step('scene',(), 'QUALITY PASS scene')
+        for line in ('Example "QUALITY FAIL scene"', 'Example: `QUALITY FAIL`',
+                     'QUALITY FAILURE is a word', 'NOTQUALITY FAIL', 'Example QUALITY FAILING'):
+            with self.subTest(line=line):
+                self.assertEqual(evaluate(step,0,line+'\n'+step.marker)['status'],'PASS')
+
+    def test_diagnostic_matrix(self):
+        step = Step('scene',(), 'QUALITY PASS scene')
+        failures = [
+            'QUALITY FAIL', 'QUALITY FAIL!', 'QUALITY FAIL.', 'QUALITY FAIL: reason',
+            '[90%]QUALITY FAIL (reason)', 'Loading... \x1b[31mQUALITY FAIL\x1b[0m!',
+            '"example" QUALITY FAIL?', '{"note":"ok"} QUALITY FAIL!',
+            'QUALITY FAIL — details', 'ERROR: failed', 'SCRIPT ERROR: failed', 'FAIL check',
+        ]
+        data = [
+            'QUALITY FAILURE', 'NOTQUALITY FAIL', 'QUALITY FAIL_more', 'QUALITY FAIL2',
+            '"Example QUALITY FAIL scene"', "'Example QUALITY FAIL scene'",
+            '\x60Example QUALITY FAIL scene\x60', 'Example "QUALITY FAIL!"',
+            json.dumps({'note':'Example QUALITY FAIL scene'}),
+            json.dumps(['say "QUALITY FAIL!" now',{'x':'QUALITY FAIL'}]),
+            'prefix '+json.dumps({'nested':{'note':'Example QUALITY FAIL!'}}),
+            'Example ERROR: in docs', 'quoted "QUALITY FAIL" and "QUALITY FAIL!"',
+        ]
+        for sep in ('\u0085','\u2028','\u2029'):
+            for token in ('QUALITY FAIL!', 'ERROR: example',step.marker):
+                line = json.dumps({'note':'example'+sep+token+sep+'only'},ensure_ascii=False)
+                data.append(line)
+                with self.subTest(sep=sep,token=token):
+                    self.assertIn(sep,line)
+                    for out,err in ((line,''),('',line)):
+                        result = evaluate(step,0,out,err)
+                        self.assertEqual(result['status'],'FAIL')
+                        self.assertIsNone(result['marker'])
+                        self.assertEqual(result['message'],'Missing success marker')
+        for expected,lines in (('FAIL',failures),('PASS',data)):
+            for line in lines:
+                for out,err in ((line+'\n'+step.marker,''),(step.marker+'\n'+line,''),(step.marker,line)):
+                    with self.subTest(expected=expected,out=out,err=err):
+                        self.assertEqual(evaluate(step,0,out,err)['status'],expected)
+                        self.assertEqual(evaluate(step,1,out,err)['status'],'FAIL')
+                with self.subTest(editor=line):
+                    status = evaluate(Step('import',()),0,line)['status']
+                    self.assertEqual(status,'BLOCKED' if expected=='FAIL' else 'PASS')
+
+    def test_process_line_endings(self):
+        step = Step('scene',(), 'QUALITY PASS scene')
+        for eol in ('\n','\r\n','\r'):
+            with self.subTest(eol=eol):
+                log = 'progress'+eol+step.marker+eol
+                self.assertEqual(evaluate(step,0,log)['status'],'PASS')
+                self.assertEqual(evaluate(step,0,log+'QUALITY FAIL!')['status'],'FAIL')
+                self.assertEqual(evaluate(step,0,log,'message'+eol+'ERROR: error')['status'],'FAIL')
+
+    def test_adjacent_settings(self):
+        from quality_runtime import diagnostic_config
+        for prefix in ('[application]', '[application] ', '[application]\nconfig/name="A" ',
+                       '[application]\nconfig/name="A"\r', 'x=true [application]n=1 ',
+                       '[other]s="a"[application]s=&"s"', '[application]#tag=1 ',
+                       '[application]v=Vector2(1,2)', '[application]values=[1,2] ',
+                       '[application]x={"a":[{"text":"run/disable_stderr=true"}]}'):
+            with self.subTest(prefix=prefix):
+                tail = ' [other]run/disable_stderr=true ; keep\n'
+                data = prefix+'run/disable_stderr=true'+tail
+                self.assertEqual(diagnostic_config(data),prefix+'run/disable_stderr=false'+tail)
+        for pad in ('\u00a0','\u2002'):
+            for section in (pad+'application','application'+pad):
+                data = '['+section+']\nrun/disable_stderr=true\n'
+                self.assertEqual(diagnostic_config(data),data)
+
+    def test_ambiguous_inline_settings(self):
+        from quality_runtime import diagnostic_config
+        for other in ('config/project_settings_override="res://other.cfg"',
+                      'run/disable_stderr=1','x=Unknown run/disable_stderr=true',
+                      'v=Array[int]([1,2] run/disable_stderr=true'):
+            with self.subTest(other=other), self.assertRaises(ValueError):
+                diagnostic_config('[application]name="sample" '+other)
+
+    def test_late_inline_settings(self):
+        with tempfile.TemporaryDirectory() as name:
+            temp = Path(name).resolve()
+            root = temp/'workspace'
+            root.mkdir()
+            path = root/'override.cfg'
+            def launch(step,*unused):
+                if step.name=='import':
+                    path.write_bytes(b'[application]x="test"run/disable_stderr=true')
+                else:
+                    self.assertEqual(path.read_bytes(),b'[application]x="test"run/disable_stderr=false')
+                return dict(name=step.name,status='PASS')
+            with patch('quality_runtime.execute',side_effect=launch):
+                rows = perform(SimpleNamespace(isolate_android_run=True),root,
+                               [Step('import',()),Step('boot',())],temp)
+                self.assertEqual([r['status'] for r in rows],['PASS','PASS'])
+
+    def test_equivalent_setting_names(self):
+        from quality_runtime import enable_diagnostics
+        for file in ('project.godot','override.cfg'):
+            for key in ('run /disable_stderr','run/disable_ stderr','run/disable_stde\trr.windows',
+                        r'"run/disable_\u0073tderr"',r'"run/disable_\U000073tderr"'):
+                with self.subTest(file=file,key=key), tempfile.TemporaryDirectory() as name:
+                    root = Path(name)
+                    config = root/file
+                    data = ('\ufeff[application]\r\n'+key+' = true ; keep\r\n'
+                            '"run/disable_ stderr"=true\nrun/disable_\u00a0stderr=true\n')
+                    config.write_bytes(data.encode())
+                    enable_diagnostics(root)
+                    self.assertEqual(config.read_bytes(),data.replace('= true','= false').encode())
+
+    def test_hidden_custom_override(self):
+        from quality_runtime import enable_diagnostics
+        for key in ('config/project_ settings_override',r'"config/project_\u0073ettings_override"'):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as name:
+                path = Path(name)/'project.godot'
+                path.write_text('[application]\n'+key+'="res://other.cfg"')
+                with self.assertRaisesRegex(ValueError,'Custom project override'):
+                    enable_diagnostics(path.parent)
+
+    def test_structured_orbit_marker(self):
+        step = runtime_steps('orbit',None)[0]
+        for checks,failures,want in [(78,[],'PASS'),(77,[],'FAIL'),(78,['error'],'FAIL')]:
+            line = json.dumps(dict(note='Example\u2028QUALITY FAIL!',checks=checks,failures=failures),
+                              ensure_ascii=False)
+            self.assertEqual(evaluate(step,0,line)['status'],want)
+
+    def test_late_settings(self):
+        with tempfile.TemporaryDirectory() as name:
+            temp = Path(name).resolve()
+            root = temp/'workspace'
+            root.mkdir()
+            config = root/'project.godot'
+            override = root/'override.cfg'
+            muted = '[application]\nrun/disable_stde rr=true\n'
+            config.write_text('[application]\n')
+            def launch(step,*unused):
+                if step.name=='build':
+                    config.write_text(muted)
+                else:
+                    self.assertNotIn('=true',config.read_text())
+                    if override.exists():
+                        self.assertNotIn('=true',override.read_text())
+                    if step.name=='import':
+                        override.write_text(muted)
+                    elif step.name=='assembly':
+                        override.unlink()
+                        config.write_text(muted)
+                return dict(name=step.name,status='PASS')
+            steps = [Step('build',(),tool='dotnet'),Step('import',()),*runtime_steps('cars',None)]
+            args = SimpleNamespace(isolate_android_run=True)
+            with patch('quality_runtime.execute',side_effect=launch):
+                rows = perform(args,root,steps,temp)
+            self.assertEqual([r['status'] for r in rows],['PASS']*4)
+
+    def test_late_unverifiable_settings_stop_execution(self):
+        with tempfile.TemporaryDirectory() as name:
+            temp = Path(name).resolve()
+            root = temp/'workspace'
+            root.mkdir()
+            (root/'project.godot').write_text('[application]\n')
+            def launch(step,*unused):
+                (root/'override.cfg').write_text('[application]\nrun /disable_stderr=1\n')
+                return dict(name=step.name,status='PASS')
+            steps = [Step('import',()),*runtime_steps('cars',None)]
+            with patch('quality_runtime.execute',side_effect=launch) as call:
+                rows = perform(SimpleNamespace(isolate_android_run=False),root,steps,temp)
+            self.assertEqual([r['status'] for r in rows],['PASS','BLOCKED','NOT_RUN'])
+            self.assertEqual(call.call_count,1)
+            self.assertIn('override.cfg',rows[1]['message'])
 
     def test_separate_diagnostics(self):
         step = Step('scene',(), 'QUALITY PASS scene')

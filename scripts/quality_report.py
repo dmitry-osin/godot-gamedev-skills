@@ -28,6 +28,11 @@ def junit(result):
     suite = ET.Element('testsuite',name='godot-quality',tests=str(len(steps)),
                        failures=str(counts['FAIL']),errors=str(counts['BLOCKED']),
                        skipped=str(counts['NOT_RUN']),time=str(round(sum(s.get('seconds',0) for s in steps),3)))
+    targets = [key for key in ('scene','csproj') if key in result]
+    if targets:
+        properties = ET.SubElement(suite,'properties')
+        for key in targets:
+            ET.SubElement(properties,'property',name=key,value=clean(result[key]))
     for step in steps:
         case = ET.SubElement(suite,'testcase',name=step['name'],classname='godot.'+result['mode'],
                              time=str(step.get('seconds',0)))

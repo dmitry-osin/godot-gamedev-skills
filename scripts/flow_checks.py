@@ -1,4 +1,5 @@
 """Bound the build, test and repair cycle. Author: Dmitry Osin."""
+import hashlib
 import os
 import re
 from pathlib import Path
@@ -12,8 +13,9 @@ from benchmark import ignored, require
 from flow_workspace import save, snapshot, verify
 from flow_plan import request
 from flow_edits import bundle, revise
+from quality_presets import active_preset
 from quality_report import EXIT, junit, outcome
-from quality_runtime import marker_line
+from quality_runtime import marker_line, runtime_targets
 from quality_suites import plan, runtime_steps
 from quality_scan import digest, read_json
 
@@ -34,7 +36,17 @@ def check_args(info,root,folder,baseline):
     return args
 
 
-def validate_editor(row, isolated):
+def validate_static(report, project_id):
+    scan = report.get('scan')
+    require(isinstance(scan,dict) and scan.get('project')==project_id,'Missing or mismatched project scan')
+    require(scan.get('errors')==[] and scan.get('blockers')==[],'Incomplete or blocked analysis')
+    if report['mode']=='check':
+        comparison = report.get('comparison')
+        require(isinstance(comparison,dict) and comparison.get('regressions')==[],
+                'Missing comparison or unresolved regressions')
+
+
+def validate_editor(row, isolated, root):
     if not isolated:
         require('android_run' not in row,'Unexpected Android isolation')
         return
@@ -44,6 +56,13 @@ def validate_editor(row, isolated):
     if info.get('action')=='detached':
         valid = info.get('restored') is True and re.fullmatch('[a-f0-9]{64}',info.get('sha256',''))
     require(valid,'Unverified Android preset restoration')
+    if root is not None:
+        before = active_preset(root)
+        if before is None:
+            require(info['action']=='unchanged','Unexpected preset detachment')
+        else:
+            require(info['action']=='detached' and info['sha256']==hashlib.sha256(before).hexdigest(),
+                    'Isolation evidence does not match the project preset')
 
 
 def validate_success(report, info, root):
@@ -53,18 +72,20 @@ def validate_success(report, info, root):
         steps = plan(root,info['suite'],info['scene'],info['csproj'])
         expected = ['analysis','architecture','quality'] + [s.name for s in steps]
         require(names==expected,'Unexpected check steps')
+        actual = {k:report[k] for k in ('scene','csproj') if k in report}
+        require(actual==runtime_targets(steps),'Scene or build project does not match the plan')
         isolated = info.get('isolate_android_run',False)
     else:
         # Standalone reports can only be checked against their declared suite.
         suite = report.get('suite')
         if not suite:
             return
-        steps = runtime_steps(suite,'res://Main.tscn' if suite=='scene' else None)
+        steps = runtime_steps(suite,report.get('scene'))
         require(names[-len(steps):]==[s.name for s in steps],'Incomplete suite')
         isolated = any('android_run' in row for row in rows)
     editors = [row for row in rows if row['name'] in ('editor_scan','import')]
     require(len(editors)==1,'Expected one editor step')
-    validate_editor(editors[0],isolated)
+    validate_editor(editors[0],isolated,root)
     for row in rows:
         if row is not editors[0]:
             require('android_run' not in row,'Unexpected isolation metadata')
@@ -92,6 +113,8 @@ def validate_reports(report,folder,info=None,root=None):
     require(outcome(rows)==report['status'],'Inconsistent step results')
     if report.get('mode'):
         reference = ET.fromstring(junit(report))
+        require([p.attrib for p in suite.findall('properties/property')]==
+                [p.attrib for p in reference.findall('properties/property')],'Inconsistent JUnit targets')
         for key in ('tests','errors','failures','skipped'):
             require(suite.get(key)==reference.get(key),'Inconsistent JUnit counts')
         for case,expected in zip(cases,reference.findall('testcase')):
@@ -113,6 +136,8 @@ def check(info,root,folder,baseline=None):
     mode = 'check' if baseline else 'baseline'
     require(report.get('schema')=='gd-quality-report-1' and report.get('mode')==mode and
             report.get('suite')==(info['suite'] if baseline else None),'Unexpected quality report')
+    if report['status']=='PASS':
+        validate_static(report,info['project_id'])
     if mode=='baseline' and report['status']=='PASS':
         require([r['name'] for r in report['steps']]==['analysis','architecture','baseline'],
                 'Incomplete baseline')

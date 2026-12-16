@@ -1,41 +1,138 @@
 """Temporarily detach runnable Android presets in the disposable editor project."""
 from contextlib import contextmanager
+from dataclasses import dataclass
 import hashlib
 import json
 import re
 from benchmark import require
 
-# Skip quoted strings (including multiline Windows export scripts) and comments.
-TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|[;#][^\n]*|["\n{}\[\]()]', re.S)
+# ConfigFile separates records by the end of a Variant, not a physical line.
+# Keep offsets into the original text so untouched fields stay byte-identical.
+SPACE = ''.join(map(chr, range(1,33)))
+BARE_KEY = str.maketrans('', '', SPACE)
+GAP = re.compile(r'(?:[\x01-\x20]|;[^\n]*(?:\n|\Z))*')
+STRING = re.compile(r'"(?:\\.|[^"\\])*"', re.S)
+TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|[;#][^\n]*|["{}\[\]()]', re.S)
+NUMBER = re.compile(r'-?[0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?')
+IDENTIFIER = re.compile(r'-?[a-zA-Z_][a-zA-Z_0-9]*')
 CLOSE = {'[': ']', '{': '}', '(': ')'}
-SECTION = re.compile(r'\[([^\]\n]+)\]')
 PRESET = re.compile(r'preset\.[0-9]+')
-INVALID = 'Ambiguous export_presets.cfg'
+INVALID = 'Ambiguous ConfigFile record'
 
 
-def records(text):
-    # Newlines inside a Variant (e.g. customized_files) are not field boundaries.
-    stack = []
-    start = 0
-    for match in TOKEN.finditer(text + '\n'):
+@dataclass(frozen=True)
+class Record:
+    section: str
+    key: str | None  # None marks a section header.
+    start: int
+    end: int
+    raw: str = ''
+    comment: str = ''
+
+    @property
+    def value_start(self):
+        return self.end - len(self.raw)
+
+
+def quoted_end(text, start):
+    match = STRING.match(text,start)
+    require(match is not None, INVALID)
+    return match.end()
+
+
+def group_end(text, start):
+    """Skip a balanced container without interpreting its nested Variants."""
+    stack = [CLOSE[text[start]]]
+    for match in TOKEN.finditer(text,start+1):
         token = match[0]
         require(token != '"', INVALID)
         if token in CLOSE:
             stack.append(CLOSE[token])
         elif token in '])}':
-            require(stack and stack.pop() == token, INVALID)
-        if stack or token[0] not in '\n;#':
+            require(stack.pop()==token, INVALID)
+            if not stack:
+                return match.end()
+    raise ValueError(INVALID)
+
+
+def value_end(text, start):
+    require(start < len(text), INVALID)
+    if text[start]=='"' or text.startswith('&"',start):
+        return quoted_end(text,start+int(text[start]=='&'))
+    if text[start] in '[{':
+        return group_end(text,start)
+    number = NUMBER.match(text,start)
+    if number:
+        return number.end()
+    name = IDENTIFIER.match(text,start)
+    require(name is not None, INVALID)
+    if name[0] in ('true','false','null','nil','inf','-inf','nan'):
+        return name.end()
+    pos = GAP.match(text,name.end()).end()
+    if name[0] in ('Array','Dictionary') and text.startswith('[',pos):
+        pos = GAP.match(text,group_end(text,pos)).end()
+    require(text.startswith('(',pos), INVALID)
+    return group_end(text,pos)
+
+
+def field_key(text, start):
+    if text[start]=='"':
+        end = quoted_end(text,start)
+        key = string_value(text[start:end])
+        pos = GAP.match(text,end).end()
+        require(text.startswith('=',pos) and ';' not in text[end:pos], INVALID)
+    else:
+        pos = text.find('=',start)
+        require(pos!=-1 and text[start] not in '])}', INVALID)
+        bare = text[start:pos]
+        require('"' not in bare and ';' not in bare and '[' not in bare, INVALID)
+        key = bare.translate(BARE_KEY)
+    require(key, INVALID)
+    return key,pos+1
+
+
+def records(text):
+    """Yield section headers and complete assignments for both consumers."""
+    require('\x00' not in text, INVALID)
+    pos = 0
+    section = ''
+    while True:
+        start = GAP.match(text,pos).end()
+        if start==len(text):
+            return
+        if text[start]=='[':
+            close = text.find(']',start+1)
+            require(close!=-1, INVALID)
+            section = text[start+1:close].strip(SPACE)
+            pos = close+1
+            yield Record(section,None,start,pos)
             continue
-        line = text[start:match.start()]
-        if line.strip():
-            yield start + len(line) - len(line.lstrip()), line.strip()
-        start = match.end()
-    require(not stack, INVALID)
+        # A leading # can be part of a key. Allow trailing annotation at EOF.
+        if text[start]=='#' and text.find('=',start)==-1:
+            return
+        key,after_key = field_key(text,start)
+        value = GAP.match(text,after_key).end()
+        pos = value_end(text,value)
+        gap = text[after_key:value]
+        yield Record(section,key,start,pos,text[value:pos],gap if ';' in gap else '')
+
+
+def unicode_escape(match):
+    # ConfigFile accepts six-digit \U escapes in addition to JSON's \u.
+    # A pair of escaped backslashes represents a literal backslash.
+    if match[1] is None:
+        return match[0]
+    return json.dumps(chr(int(match[1],16)))[1:-1]
 
 
 def string_value(raw):
+    # ConfigFile emits &"..." for StringName and literal tabs/newlines in strings.
+    if raw.startswith('&"'):
+        raw = raw[1:]
+    require(raw.startswith('"'), INVALID)
     try:
-        value = json.loads(raw)
+        raw = re.sub(r'\\\\|\\U([a-fA-F0-9]{6})', unicode_escape, raw)
+        value = json.loads(raw, strict=False)
     except ValueError:
         raise ValueError(INVALID) from None
     require(isinstance(value, str), INVALID)
@@ -44,54 +141,39 @@ def string_value(raw):
 
 def fields(text):
     sections = {}
-    section = None
-    for offset, body in records(text):
-        header = SECTION.fullmatch(body)
-        if header:
-            section = header[1].strip()
+    for record in records(text):
+        section,key = record.section,record.key
+        if key is None:
             require(section not in sections, INVALID)
             sections[section] = {}
-        elif body.startswith('[preset.') or body.startswith('[runnable_presets'):
-            raise ValueError(INVALID)
-        elif section == 'runnable_presets':
-            read_field(sections[section], offset, body, {'Android'})
-        elif section and PRESET.fullmatch(section):
-            read_field(sections[section], offset, body, {'platform', 'name', 'runnable'})
+        elif ((section=='runnable_presets' and key=='Android') or
+              (PRESET.fullmatch(section) and key in ('platform','name','runnable'))):
+            require(key not in sections[section], INVALID)
+            sections[section][key] = record
     return sections
-
-
-def read_field(dest, offset, body, wanted):
-    key, sep, raw = body.partition('=')
-    key = key.strip()
-    if key.startswith('"'):
-        key = string_value(key)
-    if key not in wanted:
-        return
-    require(sep and raw.strip() and key not in dest, INVALID)
-    dest[key] = (raw.strip(), offset, offset + len(body))
 
 
 def android_edits(sections):
     binding = sections.get('runnable_presets', {}).get('Android')
-    target = string_value(binding[0]) if binding else None
+    target = string_value(binding.raw) if binding else None
     names = set()
     for section, props in sections.items():
         if not PRESET.fullmatch(section):
             continue
         require('platform' in props, INVALID)
-        if string_value(props['platform'][0]) != 'Android':
+        if string_value(props['platform'].raw) != 'Android':
             continue
         require('name' in props, INVALID)
-        name = string_value(props['name'][0])
+        name = string_value(props['name'].raw)
         require(name and name not in names, INVALID)
         names.add(name)
         if name == target:
-            yield binding[1], binding[2], ''
+            yield binding.start, binding.end, binding.comment
         if 'runnable' in props:
-            raw, _, end = props['runnable']
-            require(raw in ('true', 'false'), INVALID)
-            if raw == 'true':
-                yield end - len(raw), end, 'false'
+            flag = props['runnable']
+            require(flag.raw in ('true','false'), INVALID)
+            if flag.raw == 'true':
+                yield flag.value_start, flag.end, 'false'
 
 
 def detached(original):
@@ -115,10 +197,13 @@ def read_preset(path):
     return path.read_bytes()
 
 
-def preview(root):
+def active_preset(root):
     before = read_preset(root/'export_presets.cfg')
-    active = before is not None and detached(before) != before
-    return dict(action='planned' if active else 'unchanged', restored=None)
+    return before if before is not None and detached(before) != before else None
+
+
+def preview(root):
+    return dict(action='planned' if active_preset(root) is not None else 'unchanged', restored=None)
 
 
 def restore(path, before, info):

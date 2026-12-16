@@ -7,15 +7,21 @@ import shutil
 import subprocess
 import tempfile
 import time
-from benchmark import ignored, require
-from quality_presets import isolated_editor, preview
+from benchmark import ignored, read_config, require
+from quality_presets import isolated_editor, preview, records
 from quality_suites import isolate, plan
+
+
+def process_lines(stream):
+    # Only process line endings delimit protocol records. Unicode separators
+    # such as U+2028 can be ordinary characters in JSON string values.
+    return re.split(r'\r\n?|\n',stream)
 
 
 def marker_line(step, log):
     if not step.marker:
         return None
-    for line in log.splitlines():
+    for line in process_lines(log):
         if step.marker=='orbit_json':
             if orbit_pass(line):
                 return line
@@ -54,22 +60,43 @@ def orbit_pass(line):
     return isinstance(data,dict) and type(data.get('checks')) is int and data['checks']>=78 and data.get('failures')==[]
 
 
+ANSI = re.compile(r'\x1b\[[0-9;]*m')
+# Consume complete, escaped quotations before testing for a failure token.
+# This includes JSON strings. A single quote in a contraction is not an opener.
+DIAGNOSTIC = re.compile(
+    r'"(?:\\.|[^"\\])*"|(?<!\w)\'(?:\\.|[^\'\\])*\'|\x60(?:\\.|[^\x60\\])*\x60'
+    r'|(?P<fail>\bQUALITY FAIL\b)|(?P<engine>SCRIPT ERROR:|ERROR:)'
+)
+
+
+def first_error(stream):
+    lines = process_lines(stream)
+    for i,line in enumerate(lines):
+        text = line.lstrip()
+        if text.startswith(('SCRIPT ERROR:', 'ERROR:', 'FAIL ')):
+            return text
+        if 'QUALITY FAIL' not in line and 'ERROR:' not in line:
+            continue
+        # A progress message can precede a Godot error with a stack trace.
+        trace = i+1 < len(lines) and lines[i+1].lstrip().startswith('at: ')
+        for match in DIAGNOSTIC.finditer(line):
+            if match['fail'] or (trace and match['engine']):
+                return line[match.start():]
+    return None
+
+
 def evaluate(step,code,log,stderr=''):
-    # A progress message without a newline must not hide a Godot diagnostic.
-    log = re.sub(r'\x1b\[[0-9;]*m','',log)
+    log, stderr = ANSI.sub('',log), ANSI.sub('',stderr or '')
     marker = marker_line(step,log)
+    error = first_error(log) or first_error(stderr)
     if stderr:
-        log += '\n' + re.sub(r'\x1b\[[0-9;]*m','',stderr)
-    errors = re.findall(r'(?m)^[ \t]*(?:SCRIPT ERROR:|ERROR:|QUALITY FAIL|FAIL ).*$'
-                        r'|(?:SCRIPT ERROR:|ERROR:).*(?=\n[ \t]+at: )',log)
-    if code or errors or (step.marker and not marker):
-        detail = errors[0].strip() if errors else 'Exit '+str(code)
-        if not code and not errors:
-            detail = 'Missing success marker'
+        log += '\n' + stderr
+    if code or error or (step.marker and not marker):
+        detail = error or ('Exit '+str(code) if code else 'Missing success marker')
         status = 'BLOCKED' if step.name in ('editor_scan','import') or code<0 else 'FAIL'
         return dict(name=step.name,status=status,exit_code=code,
                     message=detail,marker=marker,tail=log.strip()[-1200:])
-    warnings = [s[:200] for s in log.splitlines() if s.startswith('WARNING:')]
+    warnings = [s[:200] for s in process_lines(log) if s.startswith('WARNING:')]
     return dict(name=step.name,status='PASS',exit_code=code,marker=marker,warnings=warnings[:6])
 
 
@@ -130,20 +157,106 @@ def perform(args, root, steps, temp):
     for step in steps:
         if results and results[-1]['status']!='PASS':
             results.append(dict(name=step.name,status='NOT_RUN',message='Earlier step failed'))
-        elif args.isolate_android_run and step.name in ('import', 'editor_scan'):
+            continue
+        # Builds, import plugins and earlier scenes can regenerate settings.
+        if step.tool=='godot':
+            try:
+                require(root.resolve()==root and root.is_relative_to(temp/'workspace'),
+                        'Expected a disposable project')
+                enable_diagnostics(root)
+            except (OSError,ValueError) as exc:
+                results.append(dict(name=step.name,status='BLOCKED',message=str(exc)))
+                continue
+        if args.isolate_android_run and step.name in ('import', 'editor_scan'):
             results.append(editor_result(step, args, root, env, temp))
         else:
             results.append(execute(step,args,root,env))
     return results
 
 
-def run(args):
+def diagnostic_config(text):
+    """Expose engine errors without changing other settings or embedded strings."""
+    patches = []
+    for record in records(text):
+        if record.key is None:
+            continue
+        key = record.section+'/'+record.key if record.section else record.key
+        setting = key.partition('.')[0]
+        if setting == 'application/config/project_settings_override':
+            require(record.raw in ('""','"res://override.cfg"'), 'Custom project override may suppress stderr')
+        if setting == 'application/run/disable_stderr':
+            require(record.raw in ('true','false'), 'Expected a boolean for disable_stderr')
+            if record.raw == 'true':
+                patches.append((record.value_start,record.end))
+    for start,end in reversed(patches):
+        text = text[:start] + 'false' + text[end:]
+    return text
+
+
+def enable_diagnostics(root):
+    for name in ('project.godot','override.cfg'):
+        path = root/name
+        require(not path.is_symlink() and not getattr(path,'is_junction',lambda:False)(),
+                'Linked diagnostics settings: '+name)
+        if not path.exists():
+            continue
+        require(path.is_file() and path.stat().st_nlink==1,'Expected private settings: '+name)
+        data = path.read_bytes()
+        # Decode every key before comparison. A setting can contain spaces
+        # or escaped letters and need not occur verbatim in the source.
+        try:
+            text = data.decode('utf-8-sig')
+            updated = diagnostic_config(text)
+        except ValueError as exc:
+            raise ValueError(f'Cannot ensure stderr in {name}: {exc}') from exc
+        if updated != text:
+            payload = updated.encode('utf-8-sig' if data.startswith(b'\xef\xbb\xbf') else 'utf-8')
+            path.write_bytes(payload)
+            require(path.read_bytes()==payload,'Could not verify stderr settings in '+name)
+
+
+def runtime_targets(steps):
+    """Report the actual arguments, including an auto-selected project."""
+    targets = {}
+    for step in steps:
+        if step.name=='project_scene':
+            targets['scene'] = step.args[0]
+        elif step.name=='build':
+            targets['csproj'] = step.args[1]
+    return targets
+
+
+def separate_project_records(root):
+    """Keep neighbouring settings out of the line-based profile rewrite."""
+    path = root/'project.godot'
+    text = read_config(root)
+    parts = []
+    end = 0
+    for entry in records(text):
+        gap = text[end:entry.start]
+        parts.append(gap)
+        if end and '\n' not in gap:
+            parts.append('\n')
+        if entry.key is None and entry.section=='application':
+            parts.append('[application]')
+        else:
+            parts.append(text[entry.start:entry.end])
+        end = entry.end
+    parts.append(text[end:])
+    layout = ''.join(parts)
+    if layout!=text:
+        path.write_text(layout,encoding='utf-8',newline='\n')
+
+
+def run(args, report=None):
     project = args.project.resolve(strict=True)
     workspace = (args.workspace or project).resolve(strict=True)
     relative = project.relative_to(workspace)
     require(workspace!=Path(workspace.anchor),'Select a project workspace')
     require(1<=args.timeout<=1800,'Use a timeout from 1 to 1800 seconds')
     steps = plan(project,args.suite,args.scene,args.csproj)
+    if report is not None:
+        report.update(runtime_targets(steps))
     if not args.apply:
         rows = [dict(name=s.name,status='NOT_RUN',message='Preview',tool=s.tool,args=s.args) for s in steps]
         if args.isolate_android_run:
@@ -155,5 +268,6 @@ def run(args):
         require(not temp.is_relative_to(workspace),'Temporary folder is inside source')
         shutil.copytree(workspace,temp/'workspace',ignore=ignored)
         root = temp/'workspace'/relative
+        separate_project_records(root)
         isolate(root,args.suite)
         return perform(args,root,steps,temp)
